@@ -384,6 +384,7 @@ impl Ahead {
         self.most.clear();
     }
 
+    #[cfg(test)]
     fn take(&mut self) -> Vec<(usize, usize)> {
         self.most.clear();
         std::mem::take(&mut self.ranges)
@@ -586,6 +587,8 @@ static ASKING: (Mutex<Vec<(usize, usize)>>, Condvar) = (Mutex::new(Vec::new()), 
 /// Pages `[first, last)` held in [`ASKING`] until dropped.
 struct Asking(usize, usize);
 
+struct AskingMany(Vec<(usize, usize)>);
+
 impl Asking {
     fn hold(first: usize, last: usize) -> Asking {
         let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -605,6 +608,36 @@ impl Asking {
     /// Everything: an asking for a whole submission.
     fn hold_all() -> Asking {
         Asking::hold(0, usize::MAX)
+    }
+
+    fn hold_many(ranges: Vec<(usize, usize)>) -> AskingMany {
+        let mut held = ASKING.0.lock().unwrap_or_else(|error| error.into_inner());
+        let overlaps = |held: &[(usize, usize)]| {
+            ranges
+                .iter()
+                .any(|&(first, last)| held.iter().any(|&(start, end)| start < last && first < end))
+        };
+        while overlaps(&held) {
+            held = ASKING
+                .1
+                .wait(held)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+        held.extend_from_slice(&ranges);
+        AskingMany(ranges)
+    }
+}
+
+impl Drop for AskingMany {
+    fn drop(&mut self) {
+        let mut held = ASKING.0.lock().unwrap_or_else(|error| error.into_inner());
+        for range in &self.0 {
+            if let Some(index) = held.iter().position(|candidate| candidate == range) {
+                held.swap_remove(index);
+            }
+        }
+        drop(held);
+        ASKING.1.notify_all();
     }
 }
 
@@ -749,6 +782,31 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 /// call that resets written pages costs 30-70 microseconds whatever the
 /// range).
 const AHEAD_GAP: usize = (8 << 20) / PAGE;
+
+fn ahead_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        std::env::var("VICTORY_AHEAD_GAP_KB")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .map_or(AHEAD_GAP, |kilobytes| kilobytes.saturating_mul(1024) / PAGE)
+    })
+}
+
+// ponytail: query per group; cache only after every remapping path can invalidate it.
+fn reservation_of(page: usize) -> Option<(usize, usize)> {
+    use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let address = page.checked_mul(PAGE)?;
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) } == 0
+        || info.State == MEM_FREE
+        || info.AllocationBase.is_null()
+    {
+        return None;
+    }
+    let base = info.AllocationBase as usize;
+    Some((base / PAGE, allocation_end(base, address).div_ceil(PAGE)))
+}
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// Asks the kernel about many ranges `(start, end)` at once, before the
@@ -780,6 +838,7 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         return;
     }
     let _all = (!held).then(Asking::hold_all);
+    let gap = ahead_gap();
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     let mut runs = Vec::new();
     let mut i = 0;
@@ -788,7 +847,7 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
+            && pieces[k].0 <= last.saturating_add(gap)
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
             last = last.max(pieces[k].1);
@@ -1039,20 +1098,95 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
-    let mut spent = crate::timeline::span("asking: ahead");
+    let _spent = crate::timeline::span("asking: ahead");
     ask_once_end();
-    // Both parts under one hold of everything: a second hold waited for the
-    // other threads' askings again (0.5 ms a time, run fills-ab3), and no
-    // other asking comes between the two parts.
-    let _all = Asking::hold_all();
-    ask_ahead_held(ranges, true);
-    spent.next("asking: the rest");
-    ask_rest(ranges, true);
-    spent.end();
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|range| {
+            range.0 < range.1 && !published(range.0, range.1) && !refused_as_view(range.0, range.1)
+        })
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    pieces.sort_unstable();
+    pieces.dedup();
+    let gap = ahead_gap();
+    let mut groups = Vec::new();
+    let mut spans = Vec::new();
+    let mut index = 0;
+    while index < pieces.len() {
+        let first = pieces[index].0;
+        let mut last = pieces[index].1;
+        let reservation = reservation_of(first);
+        let mut next = index + 1;
+        while next < pieces.len()
+            && pieces[next].0 <= last.saturating_add(gap)
+            && last.max(pieces[next].1) - first <= AHEAD_MAX
+            && reservation
+                .is_some_and(|(start, end)| first >= start && last.max(pieces[next].1) <= end)
+        {
+            last = last.max(pieces[next].1);
+            next += 1;
+        }
+        groups.push(index..next);
+        spans.push((first, last));
+        index = next;
+    }
+    let _held = Asking::hold_many(spans);
+    let mut ahead = Vec::new();
+    let mut written = Vec::new();
+    for (asked, pages) in spread_each(groups.len(), |index| {
+        let group = &pieces[groups[index].clone()];
+        let (mut asked, mut written) = (Vec::new(), Vec::new());
+        ask_run(group, &mut asked, &mut written);
+        for &(first, last) in group {
+            if asked
+                .iter()
+                .any(|&(start, end)| start <= first && last <= end)
+            {
+                continue;
+            }
+            #[cfg(feature = "diagnostics")]
+            let started = std::time::Instant::now();
+            let pages = kernel_written(first, last);
+            #[cfg(feature = "diagnostics")]
+            alone(
+                first * PAGE,
+                last * PAGE,
+                pages.as_ref().map_or(0, Vec::len),
+                started.elapsed(),
+            );
+            if let Some(pages) = pages {
+                asked.push((first, last));
+                written.extend(pages);
+            }
+        }
+        (asked, written)
+    }) {
+        ahead.extend(asked);
+        written.extend(pages);
+    }
+    note_hot(&written);
+    if port_journal() {
+        let now = note_shared(&written);
+        let mut journal = journal_mut();
+        journal.ahead_asked = now;
+        journal.kept = !ahead.is_empty();
+        journal.ahead.set(ahead);
+    } else {
+        let mut journal = journal_mut();
+        let now = next_asking();
+        journal.ahead_asked = now;
+        for (page, parts) in written {
+            journal.notes.note(page, parts, now);
+        }
+        journal.kept = !ahead.is_empty();
+        journal.ahead.set(ahead);
+    }
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
 /// asking stands.
+#[cfg(test)]
 fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     let _all = (!held).then(Asking::hold_all);
     let mut ahead = {
@@ -1360,29 +1494,49 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     Some(answer)
 }
 
+/// Shared read handle to the write-watch [`Journal`], allowing callers to
+/// amortize the `RwLock::read` acquire/release across a batch of
+/// [`JournalRead::nothing_new`] checks. Must be dropped before calling
+/// [`writes`] or any other function that acquires the journal for writing.
+pub(crate) struct JournalRead(std::sync::RwLockReadGuard<'static, Journal>);
+
+/// Acquires a shared read handle to the write-watch journal for batched
+/// [`JournalRead::nothing_new`] checks.
+pub(crate) fn read_journal() -> JournalRead {
+    JournalRead(journal())
+}
+
+impl JournalRead {
+    /// As [`nothing_new`], reusing this shared journal guard.
+    pub(crate) fn nothing_new(&self, start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        // The bits first, then the journal, as in `writes`.
+        let known = published(start, end);
+        #[cfg(feature = "diagnostics")]
+        if known {
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+        }
+        let j = &self.0;
+        if !known && !j.ahead.holds(first, last) {
+            return false;
+        }
+        let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+            return false;
+        };
+        (ranged != 0 || taken.iter().all(|&at| at != 0))
+            && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+    }
+}
+
 /// Whether nothing of `[start, end)` was written that a copy with the notes
 /// `copied` (the asking after which each page from page `base` on was taken)
 /// and `ranged` (the asking after which a range that holds this one was
 /// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
 /// asked: the submission's asking covers the range, or its blocks are known
 /// by their bits. `false` if something would have to be asked.
+#[cfg(test)]
 pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
-    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    // The bits first, then the journal, as in `writes`.
-    let known = published(start, end);
-    #[cfg(feature = "diagnostics")]
-    if known {
-        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
-    }
-    let j = journal();
-    if !known && !j.ahead.holds(first, last) {
-        return false;
-    }
-    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
-        return false;
-    };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+    read_journal().nothing_new(start, end, base, copied, ranged)
 }
 
 impl Tracked {
@@ -3743,6 +3897,9 @@ fn allocation_end(at: usize, inside: usize) -> usize {
     let mut end = at;
     let mut next = ask(inside.max(at));
     while let Some(to) = next {
+        if to <= end {
+            break;
+        }
         end = to;
         next = ask(to);
     }
@@ -4002,6 +4159,42 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    #[test]
+    fn reservation_lookup_finds_base_from_interior_page() {
+        let memory = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                3 * PAGE,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(memory, 0);
+        let span = reservation_of(memory / PAGE + 1);
+        unsafe { VirtualFree(memory as *mut _, 0, MEM_RELEASE) };
+        assert_eq!(span, Some((memory / PAGE, memory / PAGE + 3)));
+    }
+
+    #[test]
+    fn asking_many_releases_every_held_span() {
+        let spans = vec![
+            (usize::MAX - 8, usize::MAX - 6),
+            (usize::MAX - 4, usize::MAX - 2),
+        ];
+        let held = Asking::hold_many(spans.clone());
+        assert!(
+            spans
+                .iter()
+                .all(|span| ASKING.0.lock().unwrap().contains(span))
+        );
+        drop(held);
+        assert!(
+            spans
+                .iter()
+                .all(|span| !ASKING.0.lock().unwrap().contains(span))
+        );
+    }
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {

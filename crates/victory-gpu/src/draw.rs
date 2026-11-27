@@ -597,8 +597,16 @@ fn heap_spread() -> bool {
 
 /// The host copy and range the buffer view of each of a heap's slots reads
 /// ([`State::heap_buffers`]), by slot.
-#[derive(Default)]
-struct HeapRanges<T>(Vec<Option<(T, u64, u64)>>);
+struct HeapRanges<T> {
+    index: Vec<u32>,
+    dense: Vec<(u32, (T, u64, u64))>,
+}
+
+impl<T> Default for HeapRanges<T> {
+    fn default() -> Self {
+        Self { index: Vec::new(), dense: Vec::new() }
+    }
+}
 
 /// Whether the heap buffer pass runs once a frame for each view heap a list
 /// binds, not once for all of them, and a list holds each heap's table of
@@ -617,34 +625,78 @@ pub(crate) struct BufferSweep {
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
+    last_spans: usize,
 }
 
 impl Default for BufferSweep {
     fn default() -> Self {
-        Self { passes: 0, ranges: HeapRanges(Vec::new()), unwatched: Default::default() }
+        Self {
+            passes: 0,
+            ranges: HeapRanges::default(),
+            unwatched: Default::default(),
+            last_spans: 0,
+        }
     }
 }
 
 impl<T> HeapRanges<T> {
-    fn set(&mut self, slot: u32, range: Option<(T, u64, u64)>) {
-        let slot = slot as usize;
-        if range.is_none() && slot >= self.0.len() {
+    fn clear(&mut self) {
+        self.index.fill(u32::MAX);
+        self.dense.clear();
+    }
+
+    fn remove(&mut self, slot: usize) {
+        if slot >= self.index.len() {
             return;
         }
-        if slot >= self.0.len() {
-            self.0.resize_with(slot + 1, || None);
+        let idx = self.index[slot];
+        if idx == u32::MAX {
+            return;
         }
-        self.0[slot] = range;
+        self.index[slot] = u32::MAX;
+        let idx = idx as usize;
+        self.dense.swap_remove(idx);
+        if let Some((moved_slot, _)) = self.dense.get(idx) {
+            self.index[*moved_slot as usize] = idx as u32;
+        }
+    }
+
+    fn set(&mut self, slot: u32, range: Option<(T, u64, u64)>) {
+        let slot_idx = slot as usize;
+        let Some(range) = range else {
+            self.remove(slot_idx);
+            return;
+        };
+        if slot_idx >= self.index.len() {
+            self.index.resize(slot_idx + 1, u32::MAX);
+        }
+        let idx = self.index[slot_idx];
+        if idx == u32::MAX {
+            self.index[slot_idx] = self.dense.len() as u32;
+            self.dense.push((slot, range));
+        } else {
+            self.dense[idx as usize].1 = range;
+        }
     }
 
     /// Forgets the slots of one of `parts` parts
     /// (`HostHeap::buffer_slots_of`).
     fn forget_part(&mut self, part: u32, parts: u32) {
-        self.0.iter_mut().skip(part as usize).step_by(parts as usize).for_each(|r| *r = None);
+        let mut slot = part as usize;
+        let step = parts as usize;
+        while slot < self.index.len() {
+            self.remove(slot);
+            slot += step;
+        }
     }
 
     fn ranges(&self) -> impl Iterator<Item = &(T, u64, u64)> {
-        self.0.iter().flatten()
+        self.dense.iter().map(|(_, r)| r)
+    }
+
+    #[cfg(test)]
+    fn is_none(&self, slot: u32) -> bool {
+        self.index.get(slot as usize).is_none_or(|&idx| idx == u32::MAX)
     }
 }
 
@@ -652,12 +704,42 @@ impl<T> HeapRanges<T> {
 mod heap_range_tests {
     use super::{HEAP_ROUND, HeapRanges};
 
+    #[test]
+    fn dense_ranges_match_slot_map_after_updates_removals_and_clear() {
+        let mut ranges = HeapRanges::default();
+        let mut expected = std::collections::BTreeMap::new();
+        for step in 0..2048u32 {
+            let slot = step.wrapping_mul(7919) % 257;
+            let range = (step % 3 != 0).then_some((slot, u64::from(step), u64::from(step) + 1));
+            ranges.set(slot, range);
+            if let Some(range) = range {
+                expected.insert(slot, range);
+            } else {
+                expected.remove(&slot);
+            }
+            if step % 11 == 0 {
+                let part = step % 7;
+                ranges.forget_part(part, 7);
+                expected.retain(|slot, _| slot % 7 != part);
+            }
+            let mut actual: Vec<_> = ranges.ranges().copied().collect();
+            actual.sort_unstable();
+            assert_eq!(actual, expected.values().copied().collect::<Vec<_>>());
+        }
+        let capacity = ranges.dense.capacity();
+        ranges.clear();
+        assert_eq!(ranges.dense.capacity(), capacity);
+        assert_eq!(ranges.ranges().count(), 0);
+        ranges.set(128, Some((128, 1, 2)));
+        assert_eq!(ranges.ranges().copied().collect::<Vec<_>>(), [(128, 1, 2)]);
+    }
+
     /// Round by round every slot is looked at again once, whatever was
     /// written between, and what a slot holds is what was found last.
     #[test]
     fn every_slot_is_looked_at_again_in_a_round() {
         const SLOTS: u32 = 1000;
-        let mut ranges = HeapRanges(Vec::new());
+        let mut ranges = HeapRanges::default();
         ranges.set(7, None);
         assert_eq!(ranges.ranges().count(), 0);
         for slot in (0..SLOTS).step_by(3) {
@@ -668,7 +750,7 @@ mod heap_range_tests {
             let part = (pass % HEAP_ROUND) as u32;
             ranges.forget_part(part, parts);
             for slot in (0..SLOTS).step_by(3).filter(|slot| slot % parts == part) {
-                assert!(ranges.0[slot as usize].is_none(), "slot {slot} not forgotten");
+                assert!(ranges.is_none(slot), "slot {slot} not forgotten");
                 ranges.set(slot, Some(((), pass, pass)));
             }
             assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize);
@@ -687,7 +769,7 @@ mod heap_range_tests {
         use std::collections::HashMap;
         use std::sync::Arc;
         let copies: Vec<Arc<u64>> = (0..4400).map(Arc::new).collect();
-        let (mut table, mut slots) = (HashMap::new(), HeapRanges(Vec::new()));
+        let (mut table, mut slots) = (HashMap::new(), HeapRanges::default());
         for slot in 0..72_000u32 {
             let copy = &copies[slot as usize * 7919 % 4400];
             table.insert(slot, (copy.clone(), u64::from(slot), u64::from(slot) + 64));
@@ -865,15 +947,16 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
-    let BufferSweep { passes, ranges, unwatched } = &mut *kept;
+    let BufferSweep { passes, ranges, unwatched, last_spans } = &mut *kept;
     let changed = host.buffer_changes();
-    let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
+    let round = HEAP_ROUND;
+    let all = *passes == 0 || (*passes % round == 0 && !heap_spread());
     let slots = if all {
-        ranges.0.clear();
+        ranges.clear();
         host.buffer_slots()
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
-        let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
+        let (part, parts) = ((*passes % round) as u32, round as u32);
         ranges.forget_part(part, parts);
         let mut slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
         slots.extend(changed);
@@ -922,21 +1005,15 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let found: Vec<std::sync::OnceLock<Vec<_>>> = parts.iter().map(|_| Default::default()).collect();
     crate::land::each_view(false, parts.len(), &|n| {
         let looked: Vec<_> = parts[n].iter().map(|&index| (index, look(index))).collect();
-        // (After each piece while the device lives: a cheap query.)
-        if alive
-            && let Some(why) = crate::descriptor::host::device_removed()
-            && !GONE.swap(true, Ordering::Relaxed)
-        {
-            let last: Vec<String> = parts[n]
-                .iter()
-                .filter_map(|&i| crate::descriptor::view(heap.handle(i)?).map(|v| format!("{i}: {v:?}")))
-                .map(|s| s.chars().take(200).collect())
-                .collect();
-            tracing::error!(why, "the host device went while buffer views of the heap were made; perhaps one of: {last:#?}");
-            crate::host::log_removal_context();
-        }
         let _ = found[n].set(looked);
     });
+    if alive
+        && let Some(why) = crate::descriptor::host::device_removed()
+        && !GONE.swap(true, Ordering::Relaxed)
+    {
+        tracing::error!(why, "the host device went while buffer views of the heap were made");
+        crate::host::log_removal_context();
+    }
     for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
         let range = shows.map(|(range, written)| {
             if written {
@@ -952,7 +1029,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
     // Per host copy, the span its picked views cover.
-    let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
+    let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
+        std::collections::HashMap::with_capacity_and_hasher(*last_spans, Default::default());
     let mut views = 0u32;
     for (shadow, from, to) in ranges.ranges() {
         views += 1;
@@ -961,6 +1039,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         span.1 = span.1.min(*from);
         span.2 = span.2.max(*to);
     }
+    let copies = spans.len();
+    *last_spans = copies;
     let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
@@ -974,21 +1054,32 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         std::env::var("VICTORY_UNWATCHED_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
     });
     let mut found = Vec::with_capacity(spans.len());
-    let mut next_unwatched = std::collections::HashMap::new();
-    for (shadow, from, to) in spans.values() {
-        if every > 1 && shadow.unwatched() {
-            let id = shadow.id();
-            if let Some(&(last, low, high)) = unwatched.get(&id)
-                && frame >= last && frame - last < every && low <= *from && *to <= high
-            {
-                next_unwatched.insert(id, (last, low, high));
-                continue;
+    if every > 1 {
+        let mut next_unwatched = std::collections::HashMap::with_capacity(unwatched.len());
+        for (_, (shadow, from, to)) in spans {
+            if shadow.unwatched() {
+                let id = shadow.id();
+                if let Some(&(last, low, high)) = unwatched.get(&id)
+                    && frame >= last && frame - last < every && low <= from && to <= high
+                {
+                    next_unwatched.insert(id, (last, low, high));
+                    continue;
+                }
+                next_unwatched.insert(id, (frame, from, to));
             }
-            next_unwatched.insert(id, (frame, *from, *to));
+            let end = to.min(from + shadow.left(from));
+            found.push((shadow, from, end));
         }
-        found.push((shadow.clone(), *from, (*to).min(*from + shadow.left(*from))));
+        *unwatched = next_unwatched;
+    } else {
+        if !unwatched.is_empty() {
+            unwatched.clear();
+        }
+        for (_, (shadow, from, to)) in spans {
+            let end = to.min(from + shadow.left(from));
+            found.push((shadow, from, end));
+        }
     }
-    *unwatched = next_unwatched;
     drop(kept);
     #[cfg(feature = "diagnostics")]
     let refreshed = std::time::Instant::now();
@@ -1005,7 +1096,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         tracing::info!(
             slots = slots.len(),
             views,
-            copies = spans.len(),
+            copies,
             mb = bytes >> 20,
             ms = started.elapsed().as_millis(),
             "buffer views of the heap made ready for shaders that pick them by index"
@@ -1016,8 +1107,43 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
-        *self = State::default();
+        for (heap, first, count) in self.dynamic.drain(..) {
+            crate::descriptor::release_dynamic(heap, first, count);
+        }
         self.pipeline = pipeline as usize;
+        self.heaps = [0; 2];
+        self.graphics.clear();
+        self.compute.clear();
+        self.vertex = Default::default();
+        self.index = IndexView::default();
+        self.targets.clear();
+        self.depth = 0;
+        self.depth_state = 0;
+        self.topology = 0;
+        self.topology_set = false;
+        self.target_handles.clear();
+        self.depth_handle = 0;
+        self.targets_set = false;
+        self.host_targets = None;
+        self.viewports.clear();
+        self.scissors.clear();
+        self.blend = None;
+        self.stencil = None;
+        self.depth_bounds = None;
+        self.window = None;
+        self.batch = None;
+        #[cfg(feature = "diagnostics")]
+        self.user.clear();
+        self.ambient_tables.clear();
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [0; 2];
+        self.host_heaps_set = false;
+        self.fresh_tables.clear();
+        self.root_srv_slots.clear();
+        self.root_uav_slots.clear();
+        self.tables_gone = false;
+        self.recording = 0;
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -1178,17 +1304,33 @@ impl State {
             return;
         }
         self.host_targets = Some(now);
-        let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
         let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
-        // SAFETY: an open list; the views were just made.
-        unsafe {
-            list.list.OMSetRenderTargets(
-                rtvs.len() as u32,
-                (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
-                false,
-                dsv.as_ref().map(std::ptr::from_ref),
-            )
-        };
+        if views.len() <= 8 {
+            let mut rtvs = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
+            for (dst, &(texture, ref desc)) in rtvs.iter_mut().zip(views.iter()) {
+                *dst = host.rtv(texture, desc.as_ref());
+            }
+            // SAFETY: an open list; the views were just made.
+            unsafe {
+                list.list.OMSetRenderTargets(
+                    views.len() as u32,
+                    (!views.is_empty()).then_some(rtvs.as_ptr()),
+                    false,
+                    dsv.as_ref().map(std::ptr::from_ref),
+                )
+            };
+        } else {
+            let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
+            // SAFETY: an open list; the views were just made.
+            unsafe {
+                list.list.OMSetRenderTargets(
+                    rtvs.len() as u32,
+                    (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
+                    false,
+                    dsv.as_ref().map(std::ptr::from_ref),
+                )
+            };
+        }
     }
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
@@ -1581,18 +1723,21 @@ impl State {
             if fallback && sampler_heap.is_none() {
                 sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
             }
-            let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
+            let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+            let mut n_heaps = 0;
             if let Some(h) = view_heap {
                 list.keep(&h);
-                heaps.push(Some(h));
+                heaps[n_heaps] = Some(h);
+                n_heaps += 1;
             }
             if let Some(h) = sampler_heap {
                 list.keep(&h);
-                heaps.push(Some(h));
+                heaps[n_heaps] = Some(h);
+                n_heaps += 1;
             }
-            if !heaps.is_empty() {
+            if n_heaps > 0 {
                 // SAFETY: an open list and shader-visible heaps.
-                unsafe { l.SetDescriptorHeaps(&heaps) };
+                unsafe { l.SetDescriptorHeaps(&heaps[..n_heaps]) };
             }
             self.host_heaps = self.heaps;
             self.host_heaps_set = true;
@@ -4223,6 +4368,133 @@ mod thread_tests {
     use super::*;
 
     #[test]
+    fn reset_clears_recording_state_but_keeps_allocations() {
+        let mut state = State::default();
+        state.graphics.push(Root::View(1));
+        state.compute.push(Root::View(2));
+        state.targets.push(3);
+        state.target_handles.push(4);
+        state.viewports.push(Default::default());
+        state.scissors.push(Default::default());
+        state.ambient_tables.push((1, 2));
+        state.dynamic.reserve(8);
+        state.fresh_tables.reserve(8);
+        state.root_srv_slots.insert((1, 2), (3, None));
+        state.root_uav_slots.insert((1, 2), (3, None));
+        let capacities = (
+            state.graphics.capacity(),
+            state.compute.capacity(),
+            state.targets.capacity(),
+            state.target_handles.capacity(),
+            state.viewports.capacity(),
+            state.scissors.capacity(),
+            state.ambient_tables.capacity(),
+            state.dynamic.capacity(),
+            state.fresh_tables.capacity(),
+            state.root_srv_slots.capacity(),
+            state.root_uav_slots.capacity(),
+        );
+        state.heaps = [1, 2];
+        state.vertex[0] = VertexView {
+            address: 1,
+            size: 2,
+            stride: 3,
+        };
+        state.index = IndexView {
+            address: 1,
+            size: 2,
+            format: 3,
+        };
+        state.depth = 1;
+        state.depth_state = DEPTH_WRITE;
+        state.topology = 4;
+        state.topology_set = true;
+        state.depth_handle = 5;
+        state.targets_set = true;
+        state.host_targets = Some((Vec::new(), None));
+        state.blend = Some([1.0; 4]);
+        state.stencil = Some(1);
+        state.depth_bounds = Some([0.0, 1.0]);
+        state.host_pipeline = 1;
+        state.host_roots = [2, 3];
+        state.host_heaps = [4, 5];
+        state.host_heaps_set = true;
+        state.tables_gone = true;
+        state.recording = 6;
+        state.reset(7usize as This);
+        assert_eq!(state.pipeline, 7);
+        assert_eq!(state.heaps, [0; 2]);
+        assert!(state.graphics.is_empty() && state.compute.is_empty() && state.targets.is_empty());
+        assert!(
+            state
+                .vertex
+                .iter()
+                .all(|view| view.address == 0 && view.size == 0 && view.stride == 0)
+        );
+        assert_eq!(
+            (state.index.address, state.index.size, state.index.format),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            (
+                state.depth,
+                state.depth_state,
+                state.topology,
+                state.depth_handle
+            ),
+            (0, 0, 0, 0)
+        );
+        assert!(
+            !state.topology_set
+                && !state.targets_set
+                && !state.host_heaps_set
+                && !state.tables_gone
+        );
+        assert!(
+            state.host_targets.is_none()
+                && state.blend.is_none()
+                && state.stencil.is_none()
+                && state.depth_bounds.is_none()
+        );
+        assert_eq!(
+            (
+                state.host_pipeline,
+                state.host_roots,
+                state.host_heaps,
+                state.recording
+            ),
+            (0, [0; 2], [0; 2], 0)
+        );
+        assert!(
+            state.target_handles.is_empty()
+                && state.viewports.is_empty()
+                && state.scissors.is_empty()
+        );
+        assert!(
+            state.ambient_tables.is_empty()
+                && state.fresh_tables.is_empty()
+                && state.root_srv_slots.is_empty()
+                && state.root_uav_slots.is_empty()
+        );
+        assert_eq!(
+            capacities,
+            (
+                state.graphics.capacity(),
+                state.compute.capacity(),
+                state.targets.capacity(),
+                state.target_handles.capacity(),
+                state.viewports.capacity(),
+                state.scissors.capacity(),
+                state.ambient_tables.capacity(),
+                state.dynamic.capacity(),
+                state.fresh_tables.capacity(),
+                state.root_srv_slots.capacity(),
+                state.root_uav_slots.capacity(),
+            )
+        );
+    }
+
+    #[test]
     fn threads_are_counted_in_the_programs_groups() {
         assert_eq!(dispatch_groups([8847, 1, 1], [64, 1, 1]), [139, 1, 1]);
         assert_eq!(dispatch_groups([74, 1, 1], [64, 1, 1]), [2, 1, 1]);
@@ -4231,16 +4503,45 @@ mod thread_tests {
     }
 }
 
+/// Lock-free wrapper for immutable D3D12 command signatures.
+struct SyncSignature(ID3D12CommandSignature);
+
+// SAFETY: `ID3D12CommandSignature` is immutable and free-threaded in D3D12.
+unsafe impl Send for SyncSignature {}
+unsafe impl Sync for SyncSignature {}
+
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
 fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+    static FAST: [std::sync::OnceLock<SyncSignature>; 4] = [const { std::sync::OnceLock::new() }; 4];
+    let fast_slot = match (kind, stride) {
+        (0, 16) => Some(0),  // Draw
+        (1, 20) => Some(1),  // DrawIndexed
+        (2, 12) => Some(2),  // Dispatch
+        (10, 12) => Some(3), // DispatchMesh
+        _ => None,
+    };
+    if let Some(slot) = fast_slot {
+        if let Some(signature) = FAST[slot].get() {
+            return Some(signature.0.clone());
+        }
+        let signature = make_host_signature(kind, stride)?;
+        let _ = FAST[slot].set(SyncSignature(signature.clone()));
+        return Some(signature);
+    }
     static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
         std::sync::Mutex::new(Vec::new());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
         return Some(s.clone());
     }
+    let signature = make_host_signature(kind, stride)?;
+    made.push(((kind, stride), signature.clone()));
+    Some(signature)
+}
+
+fn make_host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     let argument = D3D12_INDIRECT_ARGUMENT_DESC {
         Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32),
         ..Default::default()
@@ -4264,9 +4565,7 @@ fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
         once!(error = %e, kind, stride, "host command signature refused");
         return None;
     }
-    let signature = signature?;
-    made.push(((kind, stride), signature.clone()));
-    Some(signature)
+    signature
 }
 
 /// Gets what a shader reads or writes through a view ready: buffer data

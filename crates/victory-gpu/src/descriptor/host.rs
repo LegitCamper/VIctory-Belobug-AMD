@@ -5,6 +5,7 @@
 //! writes it (view creation and descriptor copies) and again when a draw
 //! reads it through a table and finds the slot changed.
 
+use std::borrow::Cow;
 use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -129,6 +130,7 @@ pub(crate) struct HostHeap {
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
+    gpu: u64,
     step: u32,
     /// Slots mirroring the title's; view heaps have `dynamic` more.
     count: u32,
@@ -171,8 +173,8 @@ pub(crate) struct HostHeap {
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
     /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    /// (by lists not yet reset), 64 slots per `u64` word.
+    next: Mutex<(u32, Vec<u64>)>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -1442,7 +1444,11 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize).copied();
+            let taken = {
+                let guard = host.next.lock().unwrap_or_else(|e| e.into_inner());
+                let bit = (index - host.count) as usize;
+                guard.1.get(bit / 64).map(|w| (w >> (bit % 64)) & 1 != 0)
+            };
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
@@ -1625,6 +1631,120 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
 
+/// Finds the first contiguous run of `n` zero bits in `words` within `[lo, hi)`.
+fn find_free_run(words: &[u64], lo: usize, hi: usize, n: usize) -> Option<usize> {
+    if n == 0 || lo >= hi || hi - lo < n {
+        return None;
+    }
+    let first_word = lo / 64;
+    let last_word = (hi - 1) / 64;
+    let lo_bit = lo % 64;
+    let hi_bit = hi % 64;
+    let mut run = 0usize;
+    for (w, &raw) in words
+        .iter()
+        .enumerate()
+        .take(last_word + 1)
+        .skip(first_word)
+    {
+        let mut taken = raw;
+        if w == first_word && lo_bit != 0 {
+            taken |= (1u64 << lo_bit) - 1;
+        }
+        if w == last_word && hi_bit != 0 {
+            taken |= !0u64 << hi_bit;
+        }
+        if taken == u64::MAX {
+            run = 0;
+            continue;
+        }
+        if taken == 0 {
+            if n <= 64 {
+                return Some(w * 64 - run);
+            }
+            run += 64;
+            if run >= n {
+                return Some((w + 1) * 64 - run);
+            }
+            continue;
+        }
+        let mut free = !taken;
+        if run > 0 {
+            let prefix = taken.trailing_zeros() as usize;
+            if run + prefix >= n {
+                return Some(w * 64 - run);
+            }
+            if prefix > 0 {
+                free &= !((1u64 << prefix) - 1);
+            }
+            run = 0;
+        }
+        while free != 0 {
+            let b = free.trailing_zeros() as usize;
+            let len = (free >> b).trailing_ones() as usize;
+            if len >= n {
+                return Some(w * 64 + b);
+            }
+            if b + len == 64 {
+                run = len;
+                break;
+            }
+            free &= !(((1u64 << len) - 1) << b);
+        }
+    }
+    None
+}
+
+/// Sets `n` bits starting at `first` in `words`.
+fn set_bits(words: &mut [u64], first: usize, n: usize) {
+    let end = first + n;
+    let first_word = first / 64;
+    let last_word = (end - 1) / 64;
+    let lo_mask = !0u64 << (first % 64);
+    let hi_bit = end % 64;
+    let hi_mask = if hi_bit == 0 {
+        !0u64
+    } else {
+        (1u64 << hi_bit) - 1
+    };
+    if first_word == last_word {
+        words[first_word] |= lo_mask & hi_mask;
+    } else {
+        words[first_word] |= lo_mask;
+        words[first_word + 1..last_word].fill(!0u64);
+        words[last_word] |= hi_mask;
+    }
+}
+
+/// Clears bits in `[start, end)` in `words` and returns how many were set.
+fn clear_and_count_bits(words: &mut [u64], start: usize, end: usize) -> u32 {
+    let first_word = start / 64;
+    let last_word = (end - 1) / 64;
+    let lo_mask = !0u64 << (start % 64);
+    let hi_bit = end % 64;
+    let hi_mask = if hi_bit == 0 {
+        !0u64
+    } else {
+        (1u64 << hi_bit) - 1
+    };
+    if first_word == last_word {
+        let mask = lo_mask & hi_mask;
+        let given = (words[first_word] & mask).count_ones();
+        words[first_word] &= !mask;
+        given
+    } else {
+        let mut given = (words[first_word] & lo_mask).count_ones();
+        words[first_word] &= !lo_mask;
+        for w in &mut words[first_word + 1..last_word] {
+            given += w.count_ones();
+            *w = 0;
+        }
+        given += (words[last_word] & hi_mask).count_ones();
+        words[last_word] &= !hi_mask;
+        given
+    }
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -1734,6 +1854,7 @@ impl HostHeap {
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
             cpu,
+            gpu,
             step,
             count,
             dynamic: extra,
@@ -1750,7 +1871,16 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
-            next: Mutex::new((0, vec![false; extra as usize])),
+            next: {
+                let mut words = vec![0u64; (extra as usize).div_ceil(64)];
+                let rem = (extra as usize) % 64;
+                if rem != 0
+                    && let Some(last) = words.last_mut()
+                {
+                    *last = !0u64 << rem;
+                }
+                Mutex::new((0, words))
+            },
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -1877,22 +2007,11 @@ impl HostHeap {
         let cursor = *next as usize;
         let end = self.dynamic as usize;
         let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
-        let starts = (cursor..end).chain(0..second_end);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { usize::MAX } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        let found = if enough {
+            find_free_run(taken, cursor, end, n).or_else(|| find_free_run(taken, 0, second_end, n))
+        } else {
+            None
+        };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -1908,9 +2027,13 @@ impl HostHeap {
             return None;
         };
         #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
-        self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
+        crate::copystat::add(
+            crate::copystat::C::DynamicNs,
+            started.elapsed().as_nanos() as u64,
+        );
+        set_bits(taken, first, n);
+        self.free
+            .fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         *next = ((first + n) % end) as u32;
         Some(self.count + first as u32)
     }
@@ -2260,7 +2383,7 @@ impl HostHeap {
             };
             if let Some(kept) = make(&view, self.at(slot)) {
                 self.put(slot);
-                self.keep(slot, kept);
+                self.keep(slot, kept.map(Cow::Owned));
                 remade += 1;
             }
         }
@@ -2372,7 +2495,7 @@ impl HostHeap {
                 self.put(index);
                 self.clear_twin(index);
                 LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
-                self.keep(index, kept);
+                self.keep(index, kept.map(Cow::Owned));
             }
             stale
         };
@@ -2484,7 +2607,7 @@ impl HostHeap {
                 let was = shown;
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
-                self.keep(f.index, kept);
+                self.keep(f.index, kept.map(Cow::Owned));
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
                     same_bytes(was, f.key);
@@ -2783,12 +2906,14 @@ impl HostHeap {
             return;
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
+        let start = at as usize;
+        let end = at.saturating_add(n).min(self.dynamic) as usize;
+        if start < end {
+            let given = clear_and_count_bits(&mut guard.1, start, end);
+            self.free
+                .fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+            self.too_long
+                .store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -2801,7 +2926,7 @@ impl HostHeap {
         }
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
-        self.keep(index, kept.flatten());
+        self.keep(index, kept.flatten().map(Cow::Owned));
     }
 
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
@@ -2849,7 +2974,7 @@ impl HostHeap {
             } else {
                 self.clear_twin(index);
             }
-            self.keep(index, made.kept.clone());
+            self.keep(index, made.kept.as_ref().map(Cow::Borrowed));
             Some(made.listed)
         })
     }
@@ -2906,7 +3031,7 @@ impl HostHeap {
     }
 
     /// Slot `index` now views `resource` (or nothing of the host's).
-    fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+    fn keep(&self, index: u32, resource: Option<Cow<'_, ID3D12Resource>>) {
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
@@ -2914,10 +3039,10 @@ impl HostHeap {
             use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             // The same again: nothing to retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
+            if slot.as_ref().map(Interface::as_raw) == resource.as_deref().map(Interface::as_raw) {
                 return;
             }
-            std::mem::replace(&mut *slot, resource)
+            std::mem::replace(&mut *slot, resource.map(Cow::into_owned))
         };
         // A running submission may still read the old resource through
         // this slot.
@@ -2959,7 +3084,7 @@ impl HostHeap {
         self.put(index);
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
-        self.keep(index, Some(buffer.clone()));
+        self.keep(index, Some(Cow::Borrowed(buffer)));
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -3002,7 +3127,7 @@ impl HostHeap {
         };
         self.put(index);
         self.clear_twin(index);
-        self.keep(index, Some(buffer.clone()));
+        self.keep(index, Some(Cow::Borrowed(buffer)));
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -3036,10 +3161,8 @@ impl HostHeap {
 
     /// The shader-visible handle of slot `index`.
     pub(crate) fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
-        // SAFETY: a live shader-visible heap.
-        let start = unsafe { self.heap.GetGPUDescriptorHandleForHeapStart().ptr };
         D3D12_GPU_DESCRIPTOR_HANDLE {
-            ptr: start + u64::from(index) * u64::from(self.step),
+            ptr: self.gpu + u64::from(index) * u64::from(self.step),
         }
     }
 
@@ -3090,7 +3213,7 @@ impl HostHeap {
         self.twin_made(index, twin.is_some());
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
-        self.keep(index, holds.then(|| buffer.clone()));
+        self.keep(index, holds.then_some(Cow::Borrowed(buffer)));
     }
 
     /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
@@ -3138,7 +3261,7 @@ impl HostHeap {
             host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
         }
         self.twin_made(index, true);
-        self.keep(index, Some(buffer.clone()));
+        self.keep(index, Some(Cow::Borrowed(buffer)));
         true
     }
 
@@ -3381,7 +3504,7 @@ impl HostHeap {
                     let kept = neutral_for(&view, self.at(index));
                     self.put(index);
                     self.clear_twin(index);
-                    self.keep(index, kept);
+                    self.keep(index, kept.map(Cow::Owned));
                 }
                 let late = Some(crate::frame::current());
                 let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late, asked: crate::host::now_ms() };
@@ -3409,7 +3532,7 @@ impl HostHeap {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten());
+            self.keep(index, kept.flatten().map(Cow::Owned));
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
@@ -5104,6 +5227,41 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn kept_resources_survive_borrowed_owned_and_null_updates() {
+        use windows::core::Interface;
+
+        let Some(host) = host() else {
+            eprintln!("SKIP kept_resources_survive_borrowed_owned_and_null_updates: no host GPU");
+            return;
+        };
+        let heap = HostHeap::new(false, 4).expect("create retention test heap");
+        let (first, _) = host.upload_buffer(4096).expect("create first retention buffer");
+        let (second, _) = host.upload_buffer(8192).expect("create second retention buffer");
+        let first_pointer = first.as_raw();
+        heap.keep(1, Some(Cow::Borrowed(&first)));
+        heap.keep(1, Some(Cow::Borrowed(&first)));
+        drop(first);
+        {
+            let kept = heap.kept[1].lock().unwrap();
+            let resource = kept.as_ref().expect("borrowed resource retained");
+            assert_eq!(resource.as_raw(), first_pointer);
+            assert_eq!(unsafe { resource.GetDesc().Width }, 4096);
+        }
+        heap.keep(1, Some(Cow::Owned(second.clone())));
+        heap.keep(1, Some(Cow::Owned(second.clone())));
+        {
+            let kept = heap.kept[1].lock().unwrap();
+            let resource = kept.as_ref().expect("owned replacement retained");
+            assert_eq!(resource.as_raw(), second.as_raw());
+            assert_eq!(unsafe { resource.GetDesc().Width }, 8192);
+        }
+        heap.keep(1, None);
+        heap.keep(1, None);
+        assert!(heap.kept[1].lock().unwrap().is_none());
+        assert_eq!(unsafe { second.GetDesc().Width }, 8192);
+    }
+
     /// Every host sampler heap backs all 2,048 hardware descriptors and
     /// reserves slot 2,047 as a null sentinel so `umin(index, 2047)` in
     /// `victory-shader` never reads past smaller title sampler heaps.
@@ -5592,7 +5750,7 @@ mod tests {
         };
         for (off, raw, len) in [(8, true, 128u64), (8, false, 4 * 456)] {
             let v = view(start + off, raw);
-            assert_eq!(width(&v), len.next_multiple_of(256));
+            assert_eq!(width(&v), crate::shadow::exact_alloc_size(len));
             let (copy, address, bytes) = buffer_copy(&v).unwrap();
             assert_eq!((copy.span(), address, bytes), ((start + off, len), start + off, len));
         }
@@ -6042,6 +6200,44 @@ mod tests {
         // Long after the last table, a write is due at once.
         heap.queue_texture(2, true, false, frame + 3 + TABLED_FRAMES);
         assert_eq!(slots(frame + 3 + TABLED_FRAMES), [2]);
+    }
+
+    #[test]
+    fn dynamic_bitset_matches_scalar_ranges() {
+        let mut words = [0u64; 4];
+        let mut scalar = [false; 256];
+        for (first, count) in [(0, 3), (61, 8), (127, 2), (193, 19), (252, 4)] {
+            set_bits(&mut words, first, count);
+            scalar[first..first + count].fill(true);
+        }
+        for lo in [0, 1, 3, 60, 63, 64, 65, 126, 128, 192, 213, 255] {
+            for hi in [lo, (lo + 1).min(256), (lo + 65).min(256), 256] {
+                for count in [1, 2, 4, 63, 64, 65, 127, 128, 256] {
+                    let expected = (hi - lo >= count)
+                        .then(|| {
+                            (lo..=hi - count).find(|&first| {
+                                scalar[first..first + count].iter().all(|&taken| !taken)
+                            })
+                        })
+                        .flatten();
+                    assert_eq!(
+                        find_free_run(&words, lo, hi, count),
+                        expected,
+                        "{lo}..{hi}, {count}"
+                    );
+                }
+            }
+        }
+        for (start, end) in [(62, 130), (192, 256), (0, 64), (0, 256)] {
+            let expected = scalar[start..end].iter().filter(|&&taken| taken).count() as u32;
+            assert_eq!(clear_and_count_bits(&mut words, start, end), expected);
+            scalar[start..end].fill(false);
+            for (index, &taken) in scalar.iter().enumerate() {
+                assert_eq!((words[index / 64] >> (index % 64)) & 1 != 0, taken);
+            }
+        }
+        assert_eq!(find_free_run(&words, 1, 255, 254), Some(1));
+        assert_eq!(find_free_run(&words, 0, 256, 0), None);
     }
 
     #[test]

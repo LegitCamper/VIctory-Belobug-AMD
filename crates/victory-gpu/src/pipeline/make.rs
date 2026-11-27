@@ -43,6 +43,7 @@ pub(crate) struct Pending {
     used: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
+    worker: Mutex<(u64, u32)>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -68,6 +69,7 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            worker: Mutex::new((0, 0)),
         }
     }
 
@@ -286,6 +288,7 @@ fn lost(slot: usize) {
     let Some((p, screens_only)) = job else {
         return;
     };
+    p.worker.lock().unwrap_or_else(|e| e.into_inner()).0 = 0;
     tracing::error!(
         key = p.key,
         shaders = ?p.shaders,
@@ -437,6 +440,71 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
+static BOOSTED: AtomicU64 = AtomicU64::new(0);
+
+fn boosting() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_BOOST").is_none_or(|value| value != "0"))
+}
+
+fn base_priority(screens_only: bool) -> i32 {
+    use windows_sys::Win32::System::Threading::{
+        THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST,
+    };
+    if !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|value| value != "0")
+    {
+        THREAD_PRIORITY_LOWEST
+    } else {
+        THREAD_PRIORITY_BELOW_NORMAL
+    }
+}
+
+fn set_worker_priority(maker: u64, up: bool) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenThread, SetThreadPriority, THREAD_PRIORITY_NORMAL, THREAD_SET_INFORMATION,
+    };
+    if maker == 0 {
+        return;
+    }
+    unsafe {
+        let thread = OpenThread(THREAD_SET_INFORMATION, 0, maker as u32);
+        if thread.is_null() {
+            return;
+        }
+        let priority = if up {
+            THREAD_PRIORITY_NORMAL
+        } else {
+            base_priority(maker >> 32 != 0)
+        };
+        if SetThreadPriority(thread, priority) != 0 && up {
+            BOOSTED.fetch_add(1, Ordering::Relaxed);
+        }
+        CloseHandle(thread);
+    }
+}
+
+fn boost(pending: &Pending, up: bool) {
+    if !boosting() {
+        return;
+    }
+    let mut worker = pending
+        .worker
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if up {
+        worker.1 += 1;
+        if worker.1 == 1 {
+            set_worker_priority(worker.0, true);
+        }
+    } else {
+        worker.1 -= 1;
+        if worker.1 == 0 {
+            set_worker_priority(worker.0, false);
+        }
+    }
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
@@ -465,6 +533,7 @@ fn wait(p: &Pending, frame: u64) {
     }
     let waiting = crate::timeline::span("pipeline: first use waits for a host pipeline");
     let started = Instant::now();
+    boost(p, true);
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
@@ -475,6 +544,7 @@ fn wait(p: &Pending, frame: u64) {
         held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(held);
+    boost(p, false);
     let waited = started.elapsed().min(left);
     waiting.end();
     if screen && waited > Duration::from_millis(500) {
@@ -516,15 +586,35 @@ const MAKING: u8 = 3;
 /// the first minute and a half of the world ran at 0.5 to 1.6 s a frame,
 /// dropping up to 2,900 draws a frame (run shaders-1).
 /// `VICTORY_PIPELINE_SLOW=0`: in the order the title creates them, as before.
+/// Warm accepted libraries lift this limit unless `VICTORY_PIPELINE_SLOW=1`.
 fn slow_limit() -> usize {
-    static LIMIT: OnceLock<usize> = OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        if std::env::var_os("VICTORY_PIPELINE_SLOW").is_some_and(|v| v == "0") {
-            usize::MAX
-        } else {
-            (worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1)
-        }
-    })
+    static COLD: OnceLock<usize> = OnceLock::new();
+    let cold = *COLD.get_or_init(|| {
+        (worker_count(
+            None,
+            std::thread::available_parallelism().map_or(2, |count| count.get()),
+        ) / 4)
+            .max(1)
+    });
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var_os("VICTORY_PIPELINE_SLOW") {
+        Some(value) if value == "0" => Some(false),
+        Some(value) if value == "1" => Some(true),
+        _ => None,
+    });
+    use super::library::{LOADED, MADE};
+    let serving = super::library::warm()
+        && MADE.load(Ordering::Relaxed) <= LOADED.load(Ordering::Relaxed) / 4;
+    slow_limit_for(asked, serving, cold)
+}
+
+fn slow_limit_for(asked: Option<bool>, warm: bool, cold: usize) -> usize {
+    match asked {
+        Some(false) => usize::MAX,
+        Some(true) => cold,
+        None if warm => usize::MAX,
+        None => cold,
+    }
 }
 
 struct Queue {
@@ -675,24 +765,32 @@ fn spawn_worker(screens_only: bool) -> bool {
     let spawned = std::thread::Builder::new()
         .name(format!("victory-pipelines-{slot}"))
         .spawn(move || {
+            use windows_sys::Win32::System::Threading::GetCurrentThreadId;
             WORKER_SLOT.set(slot);
             // Below the title's own threads (loading, recording),
             // and the streaming one, which is below normal itself
             // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
-            let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
             // SAFETY: a plain call on our own thread.
-            unsafe {
-                use windows::Win32::System::Threading::*;
-                let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
-                let _ = SetThreadPriority(GetCurrentThread(), priority);
-            }
+            let maker =
+                unsafe { u64::from(GetCurrentThreadId()) } | (u64::from(screens_only) << 32);
+            set_worker_priority(maker, false);
             loop {
                 let p = next(screens_only);
+                {
+                    let mut worker = p.worker.lock().unwrap_or_else(|error| error.into_inner());
+                    worker.0 = maker;
+                    set_worker_priority(maker, worker.1 > 0);
+                }
                 {
                     // (If the compiler crashes in here this thread never
                     // returns: `lost` does what follows for it.)
                     let _compile = Compile::begin(slot, &p, screens_only);
                     p.make();
+                }
+                {
+                    let mut worker = p.worker.lock().unwrap_or_else(|error| error.into_inner());
+                    worker.0 = 0;
+                    set_worker_priority(maker, false);
                 }
                 if p.was_slow.load(Ordering::Relaxed) {
                     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -726,6 +824,7 @@ fn drained() {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
+            boosted = BOOSTED.load(Ordering::Relaxed),
             "host pipelines all made"
         );
     }
@@ -735,6 +834,67 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_pipeline_limit_respects_overrides() {
+        assert_eq!(slow_limit_for(None, false, 3), 3);
+        assert_eq!(slow_limit_for(None, true, 3), usize::MAX);
+        assert_eq!(slow_limit_for(Some(true), true, 3), 3);
+        assert_eq!(slow_limit_for(Some(false), false, 3), usize::MAX);
+        let first = Arc::new(Pending::new(Vec::new(), None));
+        let second = Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_as(&first, EARLY, true), Some(true));
+        assert_eq!(queue.push_as(&second, EARLY, true), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(false, usize::MAX).unwrap(), &first));
+        assert!(Arc::ptr_eq(&queue.pop(false, usize::MAX).unwrap(), &second));
+    }
+
+    #[test]
+    fn pipeline_boost_counts_waiters_and_ignores_finished_jobs() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority,
+            THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL,
+        };
+        if !boosting() {
+            return;
+        }
+        let pending = Pending::new(Vec::new(), None);
+        let next = Pending::new(Vec::new(), None);
+        let (to_test, from_worker) = std::sync::mpsc::channel();
+        let (to_worker, from_test) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+            to_test.send(GetCurrentThreadId() as i32).unwrap();
+            for () in from_test {
+                to_test.send(GetThreadPriority(GetCurrentThread())).unwrap();
+            }
+        });
+        let maker = u64::from(from_worker.recv().unwrap() as u32);
+        let priority = || {
+            to_worker.send(()).unwrap();
+            from_worker.recv().unwrap()
+        };
+        pending.worker.lock().unwrap().0 = maker;
+        boost(&pending, true);
+        boost(&pending, true);
+        assert_eq!(priority(), THREAD_PRIORITY_NORMAL);
+        boost(&pending, false);
+        assert_eq!(priority(), THREAD_PRIORITY_NORMAL);
+        boost(&pending, false);
+        assert_eq!(priority(), base_priority(false));
+
+        boost(&pending, true);
+        pending.worker.lock().unwrap().0 = 0;
+        next.worker.lock().unwrap().0 = maker;
+        boost(&next, true);
+        boost(&pending, false);
+        assert_eq!(priority(), THREAD_PRIORITY_NORMAL);
+        boost(&next, false);
+        assert_eq!(priority(), base_priority(false));
+        drop(to_worker);
+        worker.join().unwrap();
+    }
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {

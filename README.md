@@ -145,6 +145,27 @@ private replacement and release invalidate that tracking; ordinary reservations
 remain uncached. `VICTORY_KNOWN_HOLES=0` disables hole caching for comparison.
 `bash scripts/test-play.sh` checks launcher defaults without starting the game.
 
+Additional VIctory-NVIDIA performance ports cover #444 (dynamic descriptor
+bitsets), #448 (dense active heap ranges), #285 (common indirect signatures),
+#347 (cached handles and allocation reuse), #318 (batched refresh checks),
+#145 (AVX2 copy-back comparisons), #181 (exact-view buffer recycling),
+#283 (warm pipeline scheduling), #340 (pressure-aware sweep cadence), and
+the safe portions of #207 and #390. The #390 render-target transition cache
+is excluded because resource transitions outside that cache can invalidate it.
+The #207 ordinary-reservation placeholder fallback and persistent negative
+query caches are excluded; existing explicit placeholder tracking remains.
+Pipeline priority changes synchronize worker identity with waiters, and recycled
+buffers wait for queued as well as started GPU submissions.
+
+Rescanning keeps the existing 16-part cycle and `VICTORY_TEXTURE_HASH_EVERY=8`.
+The configurable heap-rescan interval is excluded because selection and eviction
+must use the same partition count. `VICTORY_EXACT_POOL_MB=0` disables buffer
+pooling; `VICTORY_PIPELINE_BOOST=0` disables waiter priority boosts;
+`VICTORY_PIPELINE_SLOW=1` retains cold-cache throttling on warm libraries.
+`VICTORY_SWEEP_EVERY_MS=1500` restores the previous forced-sweep cadence
+(default: 15000 ms). These ports do not
+establish an FPS gain: compare the same save, camera and gameplay build.
+
 For PC FSR 4.1.2, set `[paths].fidelityfx_dir` in `victory.toml` or
 `VICTORY_FIDELITYFX_DIR` to the folder containing AMD's signed
 `amd_fidelityfx_upscaler_dx12.dll`. Use the DirectX 12 upscaler in
