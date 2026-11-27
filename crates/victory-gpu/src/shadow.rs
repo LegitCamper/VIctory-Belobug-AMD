@@ -122,7 +122,7 @@ struct Card {
     /// With [`relay`]: the offsets that went from `dirty` to the card's
     /// side, each with the number of the send that took it
     /// ([`card_dirty`]), kept until a fetch sent after it has been merged.
-    /// Locked inside `dirty`'s lock.
+    /// Acquired under `dirty`'s lock; may outlive it while publishing sends.
     sent: Mutex<SentRuns>,
     /// Whether something was put into `dirty` since it was last taken.
     touched: std::sync::atomic::AtomicBool,
@@ -580,6 +580,22 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
 #[derive(Default)]
 struct SentRuns(Vec<(u64, Vec<(usize, usize)>)>);
 
+impl Card {
+    /// Transfers dirty ranges without exposing a gap to readers of dirty and sent.
+    fn drain_dirty(&self, sent_as: u64, fetched: u64, track_sends: bool) -> Vec<(usize, usize)> {
+        let mut dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        let sent = track_sends.then(|| self.sent.lock().unwrap_or_else(|e| e.into_inner()));
+        let ranges = std::mem::take(&mut *dirty);
+        drop(dirty);
+        let ranges = joined(ranges);
+        if let Some(mut sent) = sent {
+            sent.forget(fetched);
+            sent.note_joined(sent_as, ranges.clone());
+        }
+        ranges
+    }
+}
+
 impl SentRuns {
     #[cfg(test)]
     fn note(&mut self, number: u64, ranges: Vec<(usize, usize)>) {
@@ -627,8 +643,8 @@ impl SentRuns {
 ///
 /// With [`relay`], `sent_as` is the number of the send that takes them
 /// (`crate::host`'s order of the queue): each range is noted with it, in
-/// the same lock that took it, so that a merge of pieces fetched before
-/// that send knows the card did not hold these bytes yet
+/// overlapping dirty and sent locks, so that a merge of pieces fetched
+/// before that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
@@ -643,16 +659,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             .card
             .as_ref()
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
-            .map(|c| {
-                let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = joined(std::mem::take(&mut *dirty));
-                if relay() {
-                    let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
-                    sent.forget(fetched);
-                    sent.note_joined(sent_as, ranges.clone());
-                }
-                ranges
-            })
+            .map(|c| c.drain_dirty(sent_as, fetched, relay()))
             .unwrap_or_default();
         if !ranges.is_empty() {
             out.push((shadow, ranges));
@@ -764,14 +771,15 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     // (The sort that finds what is in order already: they come as a few
     // stretches of tens of thousands in order, put behind one another.)
     ranges.sort();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    ranges.dedup_by(|next, previous| {
+        if next.0 <= previous.1 {
+            previous.1 = previous.1.max(next.1);
+            true
+        } else {
+            false
         }
-    }
-    out
+    });
+    ranges
 }
 
 /// Runs of pieces to hash again (`Host::card_before`), those that overlap
@@ -916,6 +924,7 @@ mod card_tests {
     fn ranges_join_where_they_touch() {
         assert_eq!(joined(vec![(8, 12), (0, 4), (4, 6), (10, 20), (30, 31)]), [(0, 6), (8, 20), (30, 31)]);
         assert!(joined(Vec::new()).is_empty());
+        assert_eq!(joined(vec![(3, 4), (0, 10), (0, 10), (10, 11), (13, 14)]), [(0, 11), (13, 14)]);
     }
 }
 
@@ -2865,6 +2874,110 @@ mod landing_tests {
 }
 
 #[cfg(test)]
+mod take_tests {
+    use super::{PAGE, Shadow, joined};
+
+    #[test]
+    fn draining_keeps_exact_ranges_visible_to_concurrent_landing_readers() {
+        let mut side = vec![0u8; PAGE];
+        let shadow = Shadow::unbacked(0, side.as_mut_ptr(), PAGE as u64, true);
+        let card = shadow.card.as_ref().unwrap();
+        let expected: Vec<_> = (0..PAGE).step_by(8).map(|offset| (offset, offset + 4)).collect();
+        shadow.card_changed_runs(expected.iter().rev().copied());
+        let ready = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                ready.wait();
+                for _ in 0..64 {
+                    let ranges = {
+                        let dirty = card.dirty.lock().unwrap();
+                        let sent = card.sent.lock().unwrap();
+                        let mut ranges = dirty.clone();
+                        sent.near(0, 0, PAGE, &mut ranges);
+                        ranges
+                    };
+                    assert_eq!(joined(ranges), expected);
+                }
+            });
+            scope.spawn(|| {
+                ready.wait();
+                for _ in 0..64 {
+                    shadow.card_changed_runs(expected.iter().step_by(3).copied());
+                }
+            });
+            ready.wait();
+            for number in 1..=64 {
+                shadow.card_changed_runs(expected.iter().rev().copied());
+                assert_eq!(card.drain_dirty(number, number - 1, true), expected);
+            }
+        });
+        let mut published = Vec::new();
+        card.sent.lock().unwrap().near(0, 0, PAGE, &mut published);
+        assert_eq!(published, expected);
+        assert!(card.sent.lock().unwrap().0.iter().all(|entry| entry.0 == 64));
+    }
+
+    #[test]
+    fn draining_without_relay_preserves_gaps_without_recording_sends() {
+        let mut side = [0u8; 64];
+        let shadow = Shadow::unbacked(0, side.as_mut_ptr(), side.len() as u64, true);
+        let card = shadow.card.as_ref().unwrap();
+        shadow.card_changed_runs([(32, 36), (4, 8), (0, 4)].into_iter());
+        assert_eq!(card.drain_dirty(1, 0, false), [(0, 8), (32, 36)]);
+        assert!(card.dirty.lock().unwrap().is_empty());
+        assert!(card.sent.lock().unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn refresh_batches_exact_runs_across_pages_without_resending_unchanged_bytes() {
+        let mut title = vec![0u32; PAGE];
+        let mut side = title.clone();
+        let offsets = [0, PAGE - 4, PAGE + 12, 2 * PAGE + 32, 4 * PAGE - 4];
+        for offset in offsets {
+            title[offset / 4] = 7;
+        }
+        let start = title.as_ptr() as usize;
+        let shadow = Shadow::unbacked(start as u64, side.as_mut_ptr().cast(), (4 * PAGE) as u64, true);
+        shadow.keep_stores();
+        assert_eq!(shadow.take(start, start + 4 * PAGE, true), 4 * PAGE);
+        assert_eq!(shadow.take_dirty(), offsets.map(|offset| (offset, offset + 4)));
+        assert_eq!(side, title);
+        shadow.take(start, start + 4 * PAGE, true);
+        assert!(shadow.take_dirty().is_empty());
+        title[PAGE / 4 + 4] = 9;
+        shadow.take(start, start + 4 * PAGE, true);
+        assert_eq!(shadow.take_dirty(), [(PAGE + 16, PAGE + 20)]);
+        assert_eq!(side, title);
+    }
+
+    #[test]
+    fn parallel_refresh_preserves_exact_gaps_and_initial_copy() {
+        let mut title = vec![0u32; 2 * PAGE];
+        let mut side = title.clone();
+        let offsets = [4, PAGE + 8, 3 * PAGE - 4, 4 * PAGE + 12, 7 * PAGE + 16];
+        for offset in offsets {
+            title[offset / 4] = 11;
+        }
+        let start = title.as_ptr() as usize;
+        let shadow = Shadow::unbacked(start as u64, side.as_mut_ptr().cast(), (8 * PAGE) as u64, true);
+        shadow.keep_stores();
+        std::thread::scope(|scope| {
+            for job in 0..2 {
+                let shadow = &shadow;
+                scope.spawn(move || {
+                    let from = start + job * 4 * PAGE;
+                    shadow.take(from, from + 4 * PAGE, true);
+                });
+            }
+        });
+        assert_eq!(joined(shadow.take_dirty()), offsets.map(|offset| (offset, offset + 4)));
+        assert_eq!(side, title);
+        shadow.take(start, start + 8 * PAGE, false);
+        assert_eq!(shadow.take_dirty(), [(0, 8 * PAGE)]);
+    }
+}
+
+#[cfg(test)]
 mod parts_tests {
     use super::{PAGE, by_parts};
 
@@ -4323,8 +4436,8 @@ impl Shadow {
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
         thread_local! {
-            /// A page of title memory, as read.
-            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            /// A page of title memory and exact changed offsets for one refresh job.
+            static TITLE: std::cell::RefCell<(Vec<u8>, Vec<(usize, usize)>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
@@ -4334,8 +4447,9 @@ impl Shadow {
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
-        TITLE.with_borrow_mut(|title| {
+        TITLE.with_borrow_mut(|(title, changed)| {
             title.resize(PAGE, 0);
+            changed.clear();
             let mut at = from;
             while at < to {
                 let n = (PAGE - at % PAGE).min(to - at);
@@ -4358,7 +4472,7 @@ impl Shadow {
                     // This chunk fits in one snapshot piece; invalidate it once.
                     self.changed(at - start, at - start + n);
                 }
-                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
+                changed.extend(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at - start, &was, held);
                 }
@@ -4373,6 +4487,7 @@ impl Shadow {
                 }
                 at += n;
             }
+            self.card_changed_runs(changed.drain(..));
         });
         to - from
     }

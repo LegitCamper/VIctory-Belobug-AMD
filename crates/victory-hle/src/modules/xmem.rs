@@ -177,8 +177,12 @@ pub extern "system" fn XMemVirtualAlloc(
             "XMemVirtualAlloc"
         );
     }
-    if !at.is_null() && !placeholder {
-        victory_gpu::title_memory_allocated(at as usize, size);
+    if !at.is_null() {
+        if kind & MEM_RESERVE_PLACEHOLDER != 0 {
+            victory_gpu::title_memory_placeholder(at as usize, size);
+        } else {
+            victory_gpu::title_memory_allocated(at as usize, size);
+        }
     }
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
@@ -1579,6 +1583,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 physical.views.insert(op.at, (PAGE, slice));
             }
             None if op.had && done => {
+                victory_gpu::title_memory_placeholder(op.at, PAGE);
                 physical.holes.insert(op.at, PAGE);
             }
             _ => ok &= done,
@@ -1882,6 +1887,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 MEM_PRESERVE_PLACEHOLDER,
             )
         });
+        if gone != 0 {
+            victory_gpu::title_memory_placeholder(at, size);
+        }
         if gone != 0 && at >= base && at + size <= end {
             physical.holes.insert(at, size);
         }

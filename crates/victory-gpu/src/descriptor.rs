@@ -1132,6 +1132,25 @@ const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 /// hold the address (10 and 11).
 type Shape = (bool, [u32; 14], [u32; 14]);
 
+/// ponytail: 64 direct-mapped immutable shapes per thread; grow only if collisions dominate.
+type ShapeCache = [Option<(usize, Shape)>; 64];
+
+thread_local! {
+    static SHAPE_CACHE: std::cell::RefCell<ShapeCache> = const { std::cell::RefCell::new([None; 64]) };
+}
+
+fn cached_shape(cache: &mut ShapeCache, index: usize, lookup: impl FnOnce() -> Option<Shape>) -> Option<Shape> {
+    let slot = &mut cache[index % 64];
+    if let Some((saved, shape)) = *slot
+        && saved == index
+    {
+        return Some(shape);
+    }
+    let shape = lookup()?;
+    *slot = Some((index, shape));
+    Some(shape)
+}
+
 /// Whether constant buffer views and views of placed memory are named whole
 /// in their records ([`Views`]). On by default; `VICTORY_VIEW_INLINE=0`
 /// makes every view a table entry, as before.
@@ -1198,6 +1217,28 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
     kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
 }
 
+/// Decodes the current address with its immutable shape, cached without resource lifetimes.
+fn placed_of(index: u32, generation: u32) -> Option<View> {
+    let payload = payload(index, generation);
+    let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let shape = (payload >> PLACED_ADDRESS_BITS) as usize;
+    let lookup = || views_read().shapes.get(shape).copied();
+    #[cfg(windows)]
+    let cache = crate::toggled!("VICTORY_SHAPE_CACHE");
+    #[cfg(not(windows))]
+    let cache = true;
+    let (unordered, resource, rest) = if cache {
+        SHAPE_CACHE.with(|cache| cached_shape(&mut cache.borrow_mut(), shape, lookup))
+    } else {
+        lookup()
+    }?;
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    Some(View::Placed(unordered, resource, desc))
+}
+
 impl Views {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
@@ -1212,18 +1253,6 @@ impl Views {
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
         Some(at)
-    }
-
-    /// The view of placed memory [`placed_words`] named.
-    fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
-        let payload = payload(i, generation);
-        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
-        let mut desc = [0u32; 16];
-        desc[..10].copy_from_slice(&rest[..10]);
-        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-        desc[12..].copy_from_slice(&rest[10..]);
-        Some(View::Placed(unordered, resource, desc))
     }
 
     /// The record words of `view` as a table entry, if it has one.
@@ -1500,7 +1529,7 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
+        PLACED => placed_of(i, generation),
         _ => None,
     }
 }
@@ -1970,6 +1999,43 @@ mod tests {
         assert_ne!(constant_words(0x1000, 1 << 14), constant_words(0x1000, 64));
     }
 
+    #[test]
+    fn cached_placed_shapes_keep_each_records_address() {
+        let resource = [0x5ee1_0001; 14];
+        let mut desc = [0x7a71_0001; 16];
+        let (shape, _) = shape_of(true, &resource, &desc);
+        let index = views_write().shape(shape).expect("shape fits");
+        for address in [0, 0x1_2345_6789, (1u64 << PLACED_ADDRESS_BITS) - 1, 0x1234] {
+            let [low, generation] = placed_words(index, address);
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            assert_eq!(view_at(low, generation), Some(View::Placed(true, resource, desc)));
+        }
+    }
+
+    #[test]
+    fn cached_shapes_check_indices_after_collisions() {
+        let mut cache: ShapeCache = [None; 64];
+        let first = (false, [1; 14], [2; 14]);
+        let collided = (true, [3; 14], [4; 14]);
+        assert_eq!(cached_shape(&mut cache, 0, || Some(first)), Some(first));
+        assert_eq!(cached_shape(&mut cache, 64, || Some(collided)), Some(collided));
+        assert_eq!(cached_shape(&mut cache, 0, || Some(first)), Some(first));
+        assert_eq!(cached_shape(&mut cache, 0, || panic!("cached shape queried again")), Some(first));
+    }
+
+    #[test]
+    fn missing_shapes_can_be_appended_without_invalidating_cached_shapes() {
+        let mut cache: ShapeCache = [None; 64];
+        let first = (false, [5; 14], [6; 14]);
+        let appended = (true, [7; 14], [8; 14]);
+        let mut shapes = vec![first];
+        assert_eq!(cached_shape(&mut cache, 0, || shapes.first().copied()), Some(first));
+        assert_eq!(cached_shape(&mut cache, 1, || shapes.get(1).copied()), None);
+        shapes.push(appended);
+        assert_eq!(cached_shape(&mut cache, 1, || shapes.get(1).copied()), Some(appended));
+        assert_eq!(cached_shape(&mut cache, 0, || panic!("append invalidated earlier shape")), Some(first));
+    }
+
     /// The leak of run 65: a title that writes constant buffer views and
     /// views of placed memory at ever new addresses adds nothing to the
     /// table; one shape stands for all the placed views alike.
@@ -2037,6 +2103,7 @@ mod tests {
         assert_eq!(view(a), None, "stale after release");
         create_srv(null, resource, std::ptr::null(), b);
         assert_eq!(view(b), Some(View::Shader(0x7777_0000, None)));
+        assert_eq!(view(a), None, "old generation stays stale after address reuse");
         // SAFETY: both slots are in `slots`.
         let (old, new) = unsafe { (*(a as *const [u32; 3]), *(b as *const [u32; 3])) };
         assert_ne!(old, new, "a new generation");

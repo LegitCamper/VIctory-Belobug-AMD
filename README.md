@@ -114,6 +114,9 @@ All launch defaults, including `VICTORY_WC_NO_BACK=1`, live in this checkout's
 `scripts/play.sh`; binaries come from this checkout's `target` directory.
 Caches, Proton prefix and saved games remain outside the checkout.
 Build with `cargo xwin build --locked --profile gameplay -p victory --features gameplay --target x86_64-pc-windows-msvc`.
+Run `bash scripts/play.sh --gameplay --quality` for quality with reduced CPU
+logging overhead. `--release` selects a separate full-logging executable; rebuilding
+gameplay does not update it. `--fast` is a compatibility flag, not a build selector.
 
 - `--aa`: optional spatial FXAA on the Series S scene in the existing display
   composition pass. The HUD stays unfiltered. No extra CPU submission, but
@@ -131,8 +134,15 @@ Build with `cargo xwin build --locked --profile gameplay -p victory --features g
 
 Gameplay builds omit placed-texture diagnostic tracking (ported from
 [VIctory-NVIDIA commit 5b36758982a2](https://github.com/trustno1-coder/VIctory-NVIDIA/commit/5b36758982a2))
-and avoid worker dispatch for empty/single-item refresh batches. These remove
+and avoid worker dispatch for empty/single-item refresh batches. They also skip
+per-copy timers and shared timing-counter updates when INFO logging is compiled
+out; diagnostics retain those measurements. Refresh accounting uses a fixed
+array instead of allocating a temporary vector. These remove
 CPU work; measured gameplay FPS gains still require an equivalent-scene A/B.
+Runtime-created placeholder holes are tracked explicitly, including on Proton
+builds without the native region-information query used to cache them. Mapping,
+private replacement and release invalidate that tracking; ordinary reservations
+remain uncached. `VICTORY_KNOWN_HOLES=0` disables hole caching for comparison.
 `bash scripts/test-play.sh` checks launcher defaults without starting the game.
 
 For PC FSR 4.1.2, set `[paths].fidelityfx_dir` in `victory.toml` or

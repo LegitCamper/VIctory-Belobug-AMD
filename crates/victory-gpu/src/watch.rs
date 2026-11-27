@@ -2033,7 +2033,10 @@ fn known_holes() -> bool {
 /// Whether `block` lies in a placeholder: a reservation in which pages come
 /// to be only by mapping a view (or an allocation) in its place, which an
 /// ordinary commit cannot do.
-fn placeholder(block: usize) -> bool {
+fn placeholder(g: &Guards, block: usize) -> bool {
+    if g.placeholders.contains(block) {
+        return true;
+    }
     /// `MEMORY_REGION_INFORMATION` (ntddk).
     #[repr(C)]
     #[derive(Default)]
@@ -2082,10 +2085,32 @@ pub fn title_memory_allocated(at: usize, len: usize) {
         return;
     }
     let g = guards();
+    let placeholders: Vec<usize> = g.placeholders.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
+    for block in placeholders {
+        g.placeholders.remove(block);
+    }
     let blocks: Vec<usize> = g.held.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
     for block in blocks {
         g.held.remove(block);
         PUBLISHED.clear(block);
+    }
+}
+
+/// The runtime successfully reserved placeholders or restored them after
+/// unmapping. Ordinary reservations cannot use this notification: they may
+/// be committed without replacing the reservation. Wine does not implement
+/// the native query used by [`placeholder`].
+pub fn title_memory_placeholder(at: usize, len: usize) {
+    if len == 0 || !known_holes() {
+        return;
+    }
+    let g = guards();
+    for block in at.div_ceil(BLOCK)..at.saturating_add(len) / BLOCK {
+        g.placeholders.insert(block);
+        g.absent.remove(block);
+        if g.held.remove(block) {
+            PUBLISHED.clear(block);
+        }
     }
 }
 
@@ -2325,6 +2350,8 @@ struct Guards {
     absent: Blocks,
     /// Of those, the ones in placeholders ([`known_holes`]).
     held: Blocks,
+    /// Current holes explicitly certified by the runtime, not their mapped views.
+    placeholders: Blocks,
     /// Blocks that were absent and turned out to be other memory than views
     /// when something was there again: never guarded, copied every time.
     foreign: BTreeSet<usize>,
@@ -2449,6 +2476,7 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
     clean: Blocks::new(),
     absent: Blocks::new(),
     held: Blocks::new(),
+    placeholders: Blocks::new(),
     foreign: BTreeSet::new(),
     kernel: Vec::new(),
     changing: Vec::new(),
@@ -3112,7 +3140,7 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
         }
         if block < uncommitted_until {
             g.absent.insert(block);
-            if known_holes() && placeholder(block) {
+            if known_holes() && placeholder(g, block) {
                 g.held.insert(block);
             }
         }
@@ -3664,7 +3692,12 @@ pub fn title_memory_freed(at: usize, len: usize) {
     }
     let mut g = guards();
     let first = at / BLOCK;
-    let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
+    let noted = [
+        g.protected.range(first..).next(),
+        g.absent.range(first..).next(),
+        g.foreign.range(first..).next().copied(),
+        g.placeholders.range(first..).next(),
+    ];
     let Some(noted) = noted.into_iter().flatten().min() else {
         return;
     };
@@ -3675,6 +3708,10 @@ pub fn title_memory_freed(at: usize, len: usize) {
     };
     if noted >= end {
         return;
+    }
+    let placeholders: Vec<usize> = g.placeholders.range(first..end).collect();
+    for block in placeholders {
+        g.placeholders.remove(block);
     }
     let absent: Vec<usize> = g.absent.range(first..end).collect();
     for block in absent {
@@ -3735,6 +3772,10 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     crate::inplace::title_memory_freeing(at, len);
     let mut g = guards();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+    let placeholders: Vec<usize> = g.placeholders.range(range.clone()).collect();
+    for block in placeholders {
+        g.placeholders.remove(block);
+    }
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {
         g.absent.remove(block);
@@ -4082,6 +4123,7 @@ mod tests {
                     0
                 );
             }
+            title_memory_placeholder(p, blocks * BLOCK);
             p
         }
     }
@@ -4192,6 +4234,7 @@ mod tests {
             ask();
             assert!(!known(0) && !guards().held.contains(p / BLOCK));
         }
+        title_memory_placeholder(p, BLOCK);
         ask();
         assert!((0..3).all(known) == holes);
         title_memory_freed(p, BLOCK);
@@ -5465,6 +5508,8 @@ mod many_askers_tests {
                 CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (BLOCKS * PAGE) as u32, std::ptr::null());
             (at, section)
         };
+        assert_ne!(at, 0);
+        super::title_memory_placeholder(at, BLOCKS * PAGE);
         let map = |block: usize| unsafe {
             let to = at + block * PAGE;
             VirtualFree(to as *mut _, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
@@ -5484,7 +5529,12 @@ mod many_askers_tests {
         };
         map(1);
         map(5);
-        assert!(super::placeholder(at / PAGE) && super::placeholder(at / PAGE + 7) && !super::placeholder(at / PAGE + 5));
+        {
+            let guards = super::guards_shared();
+            assert!(super::placeholder(&guards, at / PAGE)
+                && super::placeholder(&guards, at / PAGE + 7)
+                && !super::placeholder(&guards, at / PAGE + 5));
+        }
         let end = at + BLOCKS * PAGE;
         let ask = |since: u64| -> (u64, Vec<usize>) {
             let (now, written) = writes(at, end, true).expect("a view");
@@ -5508,8 +5558,9 @@ mod many_askers_tests {
         super::title_memory_unmapping(at + 5 * PAGE, PAGE);
         unsafe {
             let view = MEMORY_MAPPED_VIEW_ADDRESS { Value: (at + 5 * PAGE) as *mut _ };
-            UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER);
+            assert_ne!(UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER), 0);
         }
+        super::title_memory_placeholder(at + 5 * PAGE, PAGE);
         let (fifth, all) = ask(fourth);
         assert_eq!(all, [5]);
         assert!(super::published(at, end));
@@ -5520,11 +5571,66 @@ mod many_askers_tests {
         assert_eq!(all, []);
         // A reservation of the ordinary kind is no placeholder.
         let plain = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
-        assert!(!super::placeholder(plain / PAGE));
+        assert!(!super::placeholder(&super::guards_shared(), plain / PAGE));
         super::look_at_holes();
         assert!(!super::published(at, end), "block 0 stays asked about");
         assert!(super::published(at + PAGE, end), "the others are as they were");
         super::title_memory_unmapping(at, BLOCKS * PAGE);
+    }
+
+    #[test]
+    fn placeholders_forget_released_and_privately_replaced_blocks() {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(), std::ptr::null(), 3 * PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS,
+                std::ptr::null_mut(), 0,
+            )
+        } as usize;
+        assert_ne!(at, 0);
+        super::title_memory_placeholder(at, 3 * PAGE);
+        let tracked = |address| super::guards_shared().placeholders.contains(address / PAGE);
+        assert!(tracked(at) && tracked(at + 2 * PAGE));
+        assert_ne!(unsafe { VirtualFree(at as *mut _, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) }, 0);
+        assert!(tracked(at) && tracked(at + PAGE));
+        super::title_memory_freed(at, 0);
+        assert!(!tracked(at) && tracked(at + PAGE) && tracked(at + 2 * PAGE));
+        assert_ne!(unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }, 0);
+        let plain = unsafe { VirtualAlloc(at as *const _, PAGE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_eq!(plain, at);
+        super::title_memory_allocated(plain, PAGE);
+        assert!(!super::placeholder(&super::guards_shared(), plain / PAGE));
+        assert_eq!(unsafe { VirtualAlloc(plain as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE) } as usize, plain);
+        super::title_memory_allocated(plain, PAGE);
+        assert!(!tracked(plain));
+        super::title_memory_freed(plain, 0);
+        assert_ne!(unsafe { VirtualFree(plain as *mut _, 0, MEM_RELEASE) }, 0);
+
+        let replaced = at + PAGE;
+        assert_ne!(unsafe { VirtualFree(replaced as *mut _, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) }, 0);
+        let private = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(), replaced as *const _, PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE,
+                std::ptr::null_mut(), 0,
+            )
+        } as usize;
+        assert_eq!(private, replaced);
+        super::title_memory_allocated(private, PAGE);
+        assert!(!tracked(private) && tracked(at + 2 * PAGE));
+        super::title_memory_freed(private, PAGE);
+        assert_ne!(unsafe { VirtualFree(private as *mut _, PAGE, MEM_DECOMMIT) }, 0);
+        assert!(!super::placeholder(&super::guards_shared(), private / PAGE));
+        assert_eq!(unsafe { VirtualAlloc(private as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE) } as usize, private);
+        super::title_memory_allocated(private, PAGE);
+        assert!(!tracked(private));
+        super::title_memory_freed(private, 0);
+        assert_ne!(unsafe { VirtualFree(private as *mut _, 0, MEM_RELEASE) }, 0);
+
+        super::title_memory_freed(at + 2 * PAGE, 0);
+        assert!(!tracked(at + 2 * PAGE));
+        assert_ne!(unsafe { VirtualFree((at + 2 * PAGE) as *mut _, 0, MEM_RELEASE) }, 0);
     }
 
     /// Pages mapped into a placeholder, written and unmapped again, each by a
@@ -5554,6 +5660,8 @@ mod many_askers_tests {
                 CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (BLOCKS * PAGE) as u32, std::ptr::null());
             (at, section as usize)
         };
+        assert_ne!(at, 0);
+        super::title_memory_placeholder(at, BLOCKS * PAGE);
         let end = at + BLOCKS * PAGE;
         let (stop, by_bits) = (AtomicBool::new(false), AtomicUsize::new(0));
         let number = |written: &[(usize, u64)], block: usize| written.iter().find(|w| w.0 == at / PAGE + block).map_or(0, |w| w.1);
@@ -5592,6 +5700,7 @@ mod many_askers_tests {
                                 let view = MEMORY_MAPPED_VIEW_ADDRESS { Value: to as *mut _ };
                                 assert_ne!(UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER), 0);
                             }
+                            super::title_memory_placeholder(to, PAGE);
                             let _ = again;
                         }
                     })

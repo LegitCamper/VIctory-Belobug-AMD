@@ -27,6 +27,8 @@ while [[ $# -gt 0 ]]; do case $1 in
       '  --quality  Series X, 2560x1440 output, native render scale; more GPU work.' \
       '  --rt       Enable ray-traced lighting (slower).' \
       '  --warm     Translate shaders and warm previously used pipelines.' \
+      '  --gameplay Use optimized gameplay build (default, reduced logging).' \
+      '  --release  Use separate release build with full logging.' \
       '  --diag     Use local diagnostics build (slower, detailed logging).' \
       'Environment overrides defaults. Native 3440x1440 is not supported.'
     exit 0 ;;
@@ -41,6 +43,9 @@ case $build in
 esac
 exe=$root/target/x86_64-pc-windows-msvc/$build/victory.exe
 [[ -f $exe ]] || { echo "No $exe. Build: cargo xwin build --locked --profile $build -p victory ${features[*]} --target x86_64-pc-windows-msvc"; exit 1; }
+if [[ $build == release ]]; then
+  echo 'Release uses full logging. For lower CPU overhead, use --gameplay; --quality works with either build.' >&2
+fi
 set_default() { [[ -n ${!1:-} ]] || export "$1=$2"; }
 if ((quality)); then
   extra+=(--console series-x)

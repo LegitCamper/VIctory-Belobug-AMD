@@ -4,10 +4,12 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/scripts" "$work/game" "$work/proton" \
-  "$work/target/x86_64-pc-windows-msvc/gameplay"
+  "$work/target/x86_64-pc-windows-msvc/gameplay" \
+  "$work/target/x86_64-pc-windows-msvc/release"
 cp "$root/scripts/play.sh" "$work/scripts/play.sh"
 touch "$work/game/game_scarlett_master.exe" \
-  "$work/target/x86_64-pc-windows-msvc/gameplay/victory.exe"
+  "$work/target/x86_64-pc-windows-msvc/gameplay/victory.exe" \
+  "$work/target/x86_64-pc-windows-msvc/release/victory.exe"
 printf 'cs_5_1\n' > "$work/compiler.dll"
 cat > "$work/proton/proton" <<'PROTON'
 #!/usr/bin/env bash
@@ -38,6 +40,14 @@ has 'series-x'
 ! has 'series-s'
 has 'VICTORY_OUTPUT=2560x1440'
 has 'VICTORY_RENDER_SCALE=1'
+has "$work/target/x86_64-pc-windows-msvc/gameplay/victory.exe"
+has 'VICTORY_LOG=warn'
+run bash "$work/scripts/play.sh" --fast --release --quality 2> "$work/release-warning"
+has "$work/target/x86_64-pc-windows-msvc/release/victory.exe"
+has 'series-x'
+has 'VICTORY_OUTPUT=2560x1440'
+has 'VICTORY_RENDER_SCALE=1'
+grep -q 'use --gameplay' "$work/release-warning"
 run bash "$work/scripts/play.sh" --gameplay --quality --fast
 has 'series-x'
 ! has 'series-s'
