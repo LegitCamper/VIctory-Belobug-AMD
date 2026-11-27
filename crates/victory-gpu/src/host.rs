@@ -1157,6 +1157,45 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deferred_reset_drops_steps_and_keeps_capacity() {
+        let held = std::sync::Arc::new(());
+        let released = std::sync::Arc::downgrade(&held);
+        let mut deferred = super::Deferred::default();
+        deferred.copies.reserve(32);
+        deferred.copies.push(super::Step::Run(Box::new(move || drop(held.clone()))));
+        let allocation = deferred.copies.as_ptr();
+        let capacity = deferred.copies.capacity();
+        deferred.bound.insert(1);
+        deferred.refreshed.insert((1, 2, 3));
+        deferred.gpu_written.insert((1, 2, 3));
+        deferred.filled.insert((1, 2), 3);
+        deferred.textures.insert(1);
+        deferred.writes.push((1, crate::queue::Written::Value(2), 4));
+        deferred.budget_zeroed = true;
+        deferred.indirect_readable = 1;
+
+        deferred.reset();
+
+        assert!(released.upgrade().is_none());
+        assert!(deferred.copies.is_empty());
+        assert_eq!(deferred.copies.as_ptr(), allocation);
+        assert_eq!(deferred.copies.capacity(), capacity);
+        assert!(deferred.bound.is_empty());
+        assert!(deferred.refreshed.is_empty());
+        assert!(deferred.gpu_written.is_empty());
+        assert!(deferred.filled.is_empty());
+        assert!(deferred.textures.is_empty());
+        assert!(deferred.writes.is_empty());
+        assert_eq!(deferred.upload_bytes, 0);
+        assert!(!deferred.budget_zeroed);
+        assert_eq!(deferred.indirect_readable, 0);
+
+        deferred.reset();
+        assert_eq!(deferred.copies.as_ptr(), allocation);
+        assert_eq!(deferred.copies.capacity(), capacity);
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -2469,6 +2508,13 @@ struct Deferred {
 }
 
 impl Deferred {
+    fn reset(&mut self) {
+        let mut copies = std::mem::take(&mut self.copies);
+        copies.clear();
+        *self = Self::default();
+        self.copies = copies;
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -6598,7 +6644,7 @@ impl HostList {
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        self.deferred().reset();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();

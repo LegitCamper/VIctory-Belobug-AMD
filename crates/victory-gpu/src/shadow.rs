@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, TryLockError};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -580,7 +580,32 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
 #[derive(Default)]
 struct SentRuns(Vec<(u64, Vec<(usize, usize)>)>);
 
+#[cfg(test)]
+thread_local! {
+    static LANDING_WAIT_TEST: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
+}
+
 impl Card {
+    /// Locks both histories without holding dirty ranges while a send is published.
+    fn landing_locks(&self) -> (MutexGuard<'_, Vec<(usize, usize)>>, MutexGuard<'_, SentRuns>) {
+        loop {
+            let dirty = self.dirty.lock().unwrap_or_else(|error| error.into_inner());
+            match self.sent.try_lock() {
+                Ok(sent) => return (dirty, sent),
+                Err(TryLockError::Poisoned(error)) => return (dirty, error.into_inner()),
+                Err(TryLockError::WouldBlock) => {}
+            }
+            drop(dirty);
+            #[cfg(test)]
+            LANDING_WAIT_TEST.with_borrow_mut(|sender| {
+                if let Some(sender) = sender.take() {
+                    let _ = sender.send(());
+                }
+            });
+            drop(self.sent.lock().unwrap_or_else(|error| error.into_inner()));
+        }
+    }
+
     /// Transfers dirty ranges without exposing a gap to readers of dirty and sent.
     fn drain_dirty(&self, sent_as: u64, fetched: u64, track_sends: bool) -> Vec<(usize, usize)> {
         let mut dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
@@ -2171,7 +2196,13 @@ pub(crate) static PUT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// `title`, as (offset, bytes) in order, joined where at most `gap` bytes
 /// lie between.
 fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize, usize)> {
-    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut runs = Vec::new();
+    dword_runs_into(at, title, merged, gap, &mut runs);
+    runs
+}
+
+fn dword_runs_into(at: usize, title: &[u8], merged: &[u8], gap: usize, runs: &mut Vec<(usize, usize)>) {
+    runs.clear();
     for (from, n) in changed_runs(merged, title) {
         // Shaders write dwords: the whole of each.
         let lo = ((at + from) & !3).max(at) - at;
@@ -2181,7 +2212,6 @@ fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize,
             _ => runs.push((lo, hi - lo)),
         }
     }
-    runs
 }
 
 /// [`dword_runs`] with no gap, the fast way where it can be: a frame compares
@@ -2255,25 +2285,30 @@ fn under_fused() -> bool {
 /// takes `title`'s bytes (the words of the tail that differ, one by one):
 /// `held` is `title` afterwards.
 fn word_runs_put(at: usize, title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
-    #[cfg(target_arch = "x86_64")]
-    if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: the processor has AVX2, and the lengths are the same.
-        return unsafe { word_runs_put_avx2(title, held) };
-    }
-    let runs = dword_runs(at, title, held, 0);
-    for &(r, m) in &runs {
-        held[r..r + m].copy_from_slice(&title[r..r + m]);
-    }
+    let mut runs = Vec::new();
+    word_runs_put_into(at, title, held, &mut runs);
     runs
+}
+
+fn word_runs_put_into(address: usize, title: &[u8], held: &mut [u8], runs: &mut Vec<(usize, usize)>) {
+    runs.clear();
+    #[cfg(target_arch = "x86_64")]
+    if address.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2, and the lengths are the same.
+        return unsafe { word_runs_put_avx2(title, held, runs) };
+    }
+    dword_runs_into(address, title, held, 0, runs);
+    for &(offset, length) in runs.iter() {
+        held[offset..offset + length].copy_from_slice(&title[offset..offset + length]);
+    }
 }
 
 /// # Safety
 /// AVX2, and two slices of one length, whole words.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn word_runs_put_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
+unsafe fn word_runs_put_avx2(title: &[u8], held: &mut [u8], runs: &mut Vec<(usize, usize)>) {
     use std::arch::x86_64::*;
-    let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut push = |from: usize, len: usize| match runs.last_mut() {
         Some((a, n)) if *a + *n == from => *n += len,
         _ => runs.push((from, len)),
@@ -2313,7 +2348,6 @@ unsafe fn word_runs_put_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize, usize
         }
         i += 4;
     }
-    runs
 }
 
 /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
@@ -2403,7 +2437,7 @@ pub(crate) fn land_as_before(start: usize, now: usize, held: usize, n: usize, ti
 
 #[cfg(test)]
 mod merge_tests {
-    use super::{PAGE, PIECE, back_piece, changed_runs, dword_runs, put_changed, word_runs, word_runs_put};
+    use super::{PAGE, PIECE, back_piece, changed_runs, dword_runs, put_changed, word_runs, word_runs_put, word_runs_put_into};
 
     /// A piece put back takes the GPU's bytes where the copy changed and
     /// the title's everywhere else, reads and writes title memory only from
@@ -2605,6 +2639,32 @@ mod merge_tests {
             // At most this many runs of more than 256 bytes (the page's
             // copies of their own, `merge_page_under_writes`).
             assert!(runs.iter().filter(|r| r.1 > 256).count() <= n / 260 + 1, "round {round}");
+        }
+    }
+
+    #[test]
+    fn word_runs_put_reuses_scratch_without_preserving_old_runs() {
+        let mut scratch = Vec::with_capacity(PAGE / 4 + 1);
+        let allocation = scratch.as_ptr();
+        for address in 0..4 {
+            for length in [0, 4, 17, 253, 256, 260, PAGE] {
+                let original = vec![0u8; length];
+                for stride in [16, 1, 0] {
+                    let mut title = original.clone();
+                    if stride != 0 {
+                        for offset in (0..length).step_by(stride) {
+                            title[offset] = 1;
+                        }
+                    }
+                    let expected = dword_runs(address, &title, &original, 0);
+                    let mut held = original.clone();
+                    scratch.push((usize::MAX, usize::MAX));
+                    word_runs_put_into(address, &title, &mut held, &mut scratch);
+                    assert_eq!(scratch, expected, "address {address}, length {length}, stride {stride}");
+                    assert_eq!(held, title);
+                    assert_eq!(scratch.as_ptr(), allocation);
+                }
+            }
         }
     }
 
@@ -2890,8 +2950,7 @@ mod take_tests {
                 ready.wait();
                 for _ in 0..64 {
                     let ranges = {
-                        let dirty = card.dirty.lock().unwrap();
-                        let sent = card.sent.lock().unwrap();
+                        let (dirty, sent) = card.landing_locks();
                         let mut ranges = dirty.clone();
                         sent.near(0, 0, PAGE, &mut ranges);
                         ranges
@@ -2915,6 +2974,38 @@ mod take_tests {
         card.sent.lock().unwrap().near(0, 0, PAGE, &mut published);
         assert_eq!(published, expected);
         assert!(card.sent.lock().unwrap().0.iter().all(|entry| entry.0 == 64));
+    }
+
+    #[test]
+    fn landing_wait_for_sent_does_not_block_dirty_publication() {
+        let mut side = [0u8; 64];
+        let shadow = Shadow::unbacked(0, side.as_mut_ptr(), side.len() as u64, true);
+        let card = shadow.card.as_ref().unwrap();
+        let mut held_sent = card.sent.lock().unwrap();
+        held_sent.note(1, vec![(0, 4)]);
+        let timeout = std::time::Duration::from_secs(2);
+        let (waiting_sender, waiting) = std::sync::mpsc::channel();
+        let (published_sender, published) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(move || {
+                super::LANDING_WAIT_TEST.set(Some(waiting_sender));
+                let (dirty, sent) = card.landing_locks();
+                let mut ranges = dirty.clone();
+                sent.near(0, 0, 64, &mut ranges);
+                joined(ranges)
+            });
+            let reached_wait = waiting.recv_timeout(timeout);
+            scope.spawn(|| {
+                shadow.card_changed_runs([(12, 16), (32, 36)].into_iter());
+                let _ = published_sender.send(());
+            });
+            let made_progress = published.recv_timeout(timeout);
+            drop(held_sent);
+            let ranges = reader.join().unwrap();
+            assert!(reached_wait.is_ok(), "landing reader did not reach sent contention");
+            assert!(made_progress.is_ok(), "landing reader blocked dirty publication");
+            assert_eq!(ranges, [(0, 4), (12, 16), (32, 36)]);
+        });
     }
 
     #[test]
@@ -4437,7 +4528,7 @@ impl Shadow {
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
         thread_local! {
             /// A page of title memory and exact changed offsets for one refresh job.
-            static TITLE: std::cell::RefCell<(Vec<u8>, Vec<(usize, usize)>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+            static TITLE: std::cell::RefCell<(Vec<u8>, Vec<(usize, usize)>, Vec<(usize, usize)>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
@@ -4447,7 +4538,7 @@ impl Shadow {
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
-        TITLE.with_borrow_mut(|(title, changed)| {
+        TITLE.with_borrow_mut(|(title, changed, runs)| {
             title.resize(PAGE, 0);
             changed.clear();
             let mut at = from;
@@ -4462,12 +4553,13 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole {
+                if whole {
                     held.copy_from_slice(title);
-                    vec![(0, n)]
+                    runs.clear();
+                    runs.push((0, n));
                 } else {
-                    word_runs_put(at, title, held)
-                };
+                    word_runs_put_into(at, title, held, runs);
+                }
                 if !runs.is_empty() {
                     // This chunk fits in one snapshot piece; invalidate it once.
                     self.changed(at - start, at - start + n);
@@ -4813,8 +4905,7 @@ impl Shadow {
         let (at, n) = (at + first, last + 1 - first);
         let (gpu, held) = (&gpu[first..=last], &mut held[first..=last]);
         let skip: Vec<(usize, usize)> = {
-            let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
-            let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
+            let (dirty, sent) = card.landing_locks();
             let mut skip: Vec<(usize, usize)> = dirty.iter().copied().filter(|&(a, b)| a < at + n && b > at).collect();
             sent.near(fetched_after, at, at + n, &mut skip);
             skip
@@ -4908,8 +4999,7 @@ impl Shadow {
         crate::land::spent(crate::land::stat::LOCK, waiting);
         let (from, to) = pieces.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
         let skip: Vec<(usize, usize)> = {
-            let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
-            let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
+            let (dirty, sent) = card.landing_locks();
             let mut skip: Vec<(usize, usize)> = dirty.iter().copied().filter(|&(a, b)| a < to && b > from).collect();
             sent.near(fetched_after, from, to, &mut skip);
             skip
