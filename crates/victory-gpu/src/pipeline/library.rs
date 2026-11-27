@@ -462,8 +462,16 @@ fn library() -> Option<&'static Library> {
 /// adapter or driver change, damage).
 fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
     let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
-        // SAFETY: the bytes outlive the library (kept beside it).
+        // SAFETY: the bytes outlive the library (kept beside it). An empty
+        // slice still has a pointer; vkd3d-proton requires NULL with size 0.
         unsafe {
+            if bytes.is_empty() {
+                let mut raw = std::ptr::null_mut();
+                (device.vtable().CreatePipelineLibrary)(
+                    device.as_raw(), std::ptr::null(), 0, &ID3D12PipelineLibrary::IID, &mut raw,
+                ).ok()?;
+                return ID3D12PipelineLibrary::from_raw(raw).cast();
+            }
             device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?.cast()
         }
     };

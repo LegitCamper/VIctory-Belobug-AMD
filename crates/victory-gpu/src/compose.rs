@@ -4,6 +4,7 @@
 //!
 //! From the codec-d/cool_fox fork (641835a4, 581b0cb9). Only with
 //! `VICTORY_PLANES=1` ([`on`]); else the first plane is shown alone, as before.
+//! `VICTORY_FXAA=1` filters the scene before the interface is composed.
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -26,11 +27,40 @@ V vs(uint id : SV_VertexID) {
     v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return v;
 }
+float3 scene_color(float2 uv) {
+    float3 center = scene.SampleLevel(smooth_, uv, 0).rgb;
+#if FXAA
+    uint width, height;
+    scene.GetDimensions(width, height);
+    float2 texel = 1.0 / float2(width, height);
+    float3 luma = float3(0.299, 0.587, 0.114);
+    float northwest = dot(scene.SampleLevel(smooth_, uv + texel * float2(-1, -1), 0).rgb, luma);
+    float northeast = dot(scene.SampleLevel(smooth_, uv + texel * float2(1, -1), 0).rgb, luma);
+    float southwest = dot(scene.SampleLevel(smooth_, uv + texel * float2(-1, 1), 0).rgb, luma);
+    float southeast = dot(scene.SampleLevel(smooth_, uv + texel * float2(1, 1), 0).rgb, luma);
+    float middle = dot(center, luma);
+    float darkest = min(middle, min(min(northwest, northeast), min(southwest, southeast)));
+    float brightest = max(middle, max(max(northwest, northeast), max(southwest, southeast)));
+    if (brightest - darkest < max(0.0312, brightest * 0.125)) return center;
+    float2 direction = float2(southwest + southeast - northwest - northeast,
+                              northwest + southwest - northeast - southeast);
+    float reduce = max((northwest + northeast + southwest + southeast) / 32.0, 1.0 / 128.0);
+    direction = clamp(direction / (min(abs(direction.x), abs(direction.y)) + reduce), -8.0, 8.0) * texel;
+    float3 inner = 0.5 * (scene.SampleLevel(smooth_, uv - direction / 6.0, 0).rgb
+                       + scene.SampleLevel(smooth_, uv + direction / 6.0, 0).rgb);
+    float3 outer = inner * 0.5 + 0.25 * (scene.SampleLevel(smooth_, uv - direction * 0.5, 0).rgb
+                                     + scene.SampleLevel(smooth_, uv + direction * 0.5, 0).rgb);
+    float filtered = dot(outer, luma);
+    return filtered < darkest || filtered > brightest ? inner : outer;
+#else
+    return center;
+#endif
+}
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
-    float4 s = scene.SampleLevel(smooth_, v.uv, 0);
+    float3 color = scene_color(v.uv);
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
-    return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
+    return float4(saturate(o.rgb + color * (1 - saturate(o.a))), 1);
 }
 "#;
 
@@ -54,14 +84,15 @@ unsafe impl Send for Composer {}
 // SAFETY: as above.
 unsafe impl Sync for Composer {}
 
-fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
+fn compile(entry: PCSTR, target: PCSTR, fxaa: bool) -> windows::core::Result<ID3DBlob> {
+    let source = format!("#define FXAA {}\n{SOURCE}", u8::from(fxaa));
     let mut code: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; the out pointer is
     // ours.
     unsafe {
         D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
+            source.as_ptr().cast(),
+            source.len(),
             s!("compose"),
             None,
             None,
@@ -78,9 +109,14 @@ fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
 
 impl Composer {
     pub(crate) fn new(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
+        let fxaa = std::env::var_os("VICTORY_FXAA").is_some_and(|value| value == "1");
+        Self::with_fxaa(host, format, fxaa)
+    }
+
+    fn with_fxaa(host: &Host, format: DXGI_FORMAT, fxaa: bool) -> windows::core::Result<Self> {
         let (vs, ps) = (
-            compile(s!("vs"), s!("vs_5_1"))?,
-            compile(s!("ps"), s!("ps_5_1"))?,
+            compile(s!("vs"), s!("vs_5_1"), fxaa)?,
+            compile(s!("ps"), s!("ps_5_1"), fxaa)?,
         );
         // SAFETY: the blobs' own bytes, alive through the calls.
         unsafe {
@@ -227,13 +263,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compiles_both_fxaa_modes() {
+        for fxaa in [false, true] {
+            compile(s!("vs"), s!("vs_5_1"), fxaa).unwrap();
+            compile(s!("ps"), s!("ps_5_1"), fxaa).unwrap();
+        }
+    }
+
+    #[test]
     fn composes_scaled_premultiplied_plane_on_gpu() {
+        for fxaa in [false, true] {
+            compose_planes(fxaa);
+        }
+    }
+
+    fn compose_planes(fxaa: bool) {
         let Some(host) = crate::host::host() else {
             eprintln!("skipping display-plane readback: no D3D12 device");
             return;
         };
         let format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        let mut compositor = Composer::new(host, format).unwrap();
+        let mut compositor = Composer::with_fxaa(host, format, fxaa).unwrap();
         let list = host.new_list().unwrap();
         let texture = |width: u64| -> ID3D12Resource {
             let mut resource = None;
@@ -328,10 +378,10 @@ mod tests {
             {
                 assert!(
                     actual.abs_diff(expected) <= 1,
-                    "unexpected composite {pixels:?}"
+                    "unexpected composite {pixels:?}, FXAA={fxaa}"
                 );
             }
-            eprintln!("D3D12 display-plane readback RGBA: {pixels:?}");
+            eprintln!("D3D12 display-plane readback RGBA: {pixels:?}, FXAA={fxaa}");
         }
     }
 }

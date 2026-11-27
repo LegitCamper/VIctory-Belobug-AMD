@@ -81,3 +81,7 @@ codegen-units = 1
 inherits = "release"
 lto = false
 codegen-units = 16
+
+# Gameplay executable is built separately from the full release logger.
+[profile.gameplay]
+inherits = "release"

@@ -1506,7 +1506,8 @@ fn spin(there: impl Fn() -> bool) {
 
 /// How many threads are kept for [`wide`].
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6))
 }
 
 fn workers() -> &'static Workers {
@@ -1600,6 +1601,12 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    if n < 2 {
+        if n == 1 {
+            work(0);
+        }
+        return;
+    }
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
     let threads = (wide_threads() + 1).min(n);
@@ -1809,9 +1816,23 @@ pub(crate) fn back_line(frames: f64) {
 
 #[cfg(test)]
 mod wide_tests {
-    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide};
+    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide, wide_each};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn each_index_runs_once_before_wide_each_returns() {
+        for count in [0usize, 1, 2, 7, 300] {
+            let visits = Arc::new((0..count.max(1)).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+            let work_visits = visits.clone();
+            wide_each(count, move |index| {
+                work_visits[index].fetch_add(1, Ordering::Relaxed);
+            });
+            for visits in visits.iter() {
+                assert_eq!(visits.load(Ordering::Relaxed), usize::from(count > 0), "{count} indices");
+            }
+        }
+    }
 
     /// Every job runs once, however many there are, and `wide` returns
     /// only when all have.
@@ -2554,7 +2575,8 @@ mod merge_tests {
             seed
         };
         for round in 0..300 {
-            let n = [PAGE, 4096, 256, 260, 4, 0, 1000][round % 7];
+            let n = [PAGE, 4096, 256, 260, 4, 0, 1000, 253, 17][round % 9];
+            let address = round % 4;
             let held: Vec<u8> = (0..n).map(|_| next() as u8).collect();
             let mut title = held.clone();
             // Sparse words, dense stretches, single bytes of words.
@@ -2566,9 +2588,9 @@ mod merge_tests {
                     *b = b.wrapping_add(1 + (next() % 255) as u8);
                 }
             }
-            let want = word_runs(0, &title, &held);
+            let want = dword_runs(address, &title, &held, 0);
             let mut merged = held.clone();
-            let runs = word_runs_put(0, &title, &mut merged);
+            let runs = word_runs_put(address, &title, &mut merged);
             assert_eq!(runs, want, "round {round}");
             assert_eq!(merged, title, "round {round}");
             // At most this many runs of more than 256 bytes (the page's
@@ -4326,21 +4348,29 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
-                for &(a, len) in &runs {
-                    held[a..a + len].copy_from_slice(&title[a..a + len]);
-                    self.changed(at - start + a, at - start + a + len);
+                let runs = if whole {
+                    held.copy_from_slice(title);
+                    vec![(0, n)]
+                } else {
+                    word_runs_put(at, title, held)
+                };
+                if !runs.is_empty() {
+                    // This chunk fits in one snapshot piece; invalidate it once.
+                    self.changed(at - start, at - start + n);
                 }
                 self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at - start, &was, held);
                 }
-                SEND[0].fetch_add(n as u64, Ordering::Relaxed);
-                if runs.is_empty() {
-                    SEND[1].fetch_add(n as u64, Ordering::Relaxed);
+                // Counting changed bytes walks every run again solely for the info log.
+                if tracing::level_filters::STATIC_MAX_LEVEL >= tracing::Level::INFO {
+                    SEND[0].fetch_add(n as u64, Ordering::Relaxed);
+                    if runs.is_empty() {
+                        SEND[1].fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
+                    SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
                 }
-                SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
                 at += n;
             }
         });

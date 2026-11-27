@@ -105,6 +105,36 @@ built with that feature, request DRED with
 `scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
 something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
 
+### Linux / Proton gameplay options
+
+The experimental `bash scripts/play.sh` launcher uses the
+optimized gameplay build and Series S. Ray-traced lighting defaults off;
+`--rt` restores it. Explicit environment values override launcher defaults.
+All launch defaults, including `VICTORY_WC_NO_BACK=1`, live in this checkout's
+`scripts/play.sh`; binaries come from this checkout's `target` directory.
+Caches, Proton prefix and saved games remain outside the checkout.
+Build with `cargo xwin build --locked --profile gameplay -p victory --features gameplay --target x86_64-pc-windows-msvc`.
+
+- `--aa`: optional spatial FXAA on the Series S scene in the existing display
+  composition pass. The HUD stays unfiltered. No extra CPU submission, but
+  additional GPU sampling; this is not temporal reconstruction or frame generation.
+  `VICTORY_FXAA=0` disables it.
+- `--quality`: Series X, 2560x1440 output and native render scale using the
+  title's own upscaler. Sharper input costs more GPU work; FPS is not guaranteed
+  to improve. Use separately from `--aa`. Override with `VICTORY_OUTPUT` and
+  `VICTORY_RENDER_SCALE` if needed.
+- Native 3440x1440 is not a supported title mode. Use 16:9 output without
+  stretching; these options do not add ultrawide FOV or HUD support.
+- `VICTORY_PORT_JOURNAL=1` is an experimental CPU-lock reduction to A/B against
+  the same save and camera, not a default. Keep `VICTORY_PORT_CONSTANTS=0`:
+  in-place constants produced a black scene on this RX 7900 XT / Proton setup.
+
+Gameplay builds omit placed-texture diagnostic tracking (ported from
+[VIctory-NVIDIA commit 5b36758982a2](https://github.com/trustno1-coder/VIctory-NVIDIA/commit/5b36758982a2))
+and avoid worker dispatch for empty/single-item refresh batches. These remove
+CPU work; measured gameplay FPS gains still require an equivalent-scene A/B.
+`bash scripts/test-play.sh` checks launcher defaults without starting the game.
+
 For PC FSR 4.1.2, set `[paths].fidelityfx_dir` in `victory.toml` or
 `VICTORY_FIDELITYFX_DIR` to the folder containing AMD's signed
 `amd_fidelityfx_upscaler_dx12.dll`. Use the DirectX 12 upscaler in
