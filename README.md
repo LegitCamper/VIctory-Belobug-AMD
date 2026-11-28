@@ -108,7 +108,7 @@ something is wrong. `-RayTracing` turns the title's ray-traced indirect light on
 ### Linux / Proton gameplay options
 
 The experimental `bash scripts/play.sh` launcher uses the
-optimized gameplay build and Series S. Ray-traced lighting defaults off;
+optimized gameplay build and Series X. Ray-traced lighting defaults off;
 `--rt` restores it. Explicit environment values override launcher defaults.
 All launch defaults, including `VICTORY_WC_NO_BACK=1`, live in this checkout's
 `scripts/play.sh`; binaries come from this checkout's `target` directory.
@@ -118,13 +118,11 @@ Run `bash scripts/play.sh --gameplay --quality` for quality with reduced CPU
 logging overhead. `--release` selects a separate full-logging executable; rebuilding
 gameplay does not update it. `--fast` is a compatibility flag, not a build selector.
 
-- `--aa`: optional spatial FXAA on the Series S scene in the existing display
-  composition pass. The HUD stays unfiltered. No extra CPU submission, but
-  additional GPU sampling; this is not temporal reconstruction or frame generation.
-  `VICTORY_FXAA=0` disables it.
+- `--aa`: rejected because its FXAA uses the Series S display composition path.
+  The launcher no longer selects Series S; use `--quality` for native 1440p.
 - `--quality`: Series X, 2560x1440 output and native render scale using the
   title's own upscaler. Sharper input costs more GPU work; FPS is not guaranteed
-  to improve. Use separately from `--aa`. Override with `VICTORY_OUTPUT` and
+  to improve. Override with `VICTORY_OUTPUT` and
   `VICTORY_RENDER_SCALE` if needed.
 - Native 3440x1440 is not a supported title mode. Use 16:9 output without
   stretching; these options do not add ultrawide FOV or HUD support.

@@ -31,10 +31,11 @@ has 'VICTORY_BVH_BUILDER=0'
 has 'VICTORY_PORT_CONSTANTS=0'
 has 'VICTORY_WC_NO_BACK=1'
 has 'VICTORY_PANEL=0'
-has 'series-s'
-run bash "$work/scripts/play.sh" --gameplay --fast --aa
-has 'VICTORY_FXAA=1'
-has 'series-s'
+has 'series-x'
+! has 'series-s'
+run bash "$work/scripts/play.sh" --gameplay --fast --safe
+has 'series-x'
+! has 'series-s'
 run bash "$work/scripts/play.sh" --gameplay --fast --quality
 has 'series-x'
 ! has 'series-s'
@@ -58,13 +59,16 @@ has 'VICTORY_RENDER_SCALE=0.75'
 has 'VICTORY_BVH_BUILDER=1'
 run bash "$work/scripts/play.sh" --gameplay --fast --rt
 has 'VICTORY_BVH_BUILDER=1'
-run VICTORY_FXAA=0 bash "$work/scripts/play.sh" --gameplay --fast --aa
-has 'VICTORY_FXAA=0'
 run VICTORY_WC_NO_BACK=0 bash "$work/scripts/play.sh"
 has 'VICTORY_WC_NO_BACK=0'
-if run bash "$work/scripts/play.sh" --gameplay --aa --quality 2>/dev/null; then
-  echo 'Expected incompatible AA/quality options to fail.' >&2
-  exit 1
-fi
-run GAME_DIR="$work/missing" bash "$work/scripts/play.sh" --help >/dev/null
+for options in '--aa' '--aa --quality'; do
+  read -r -a args <<< "$options"
+  if run bash "$work/scripts/play.sh" --gameplay "${args[@]}" 2> "$work/aa-error"; then
+    echo 'Expected Series S-only AA option to fail.' >&2
+    exit 1
+  fi
+  grep -q 'Series S composition path' "$work/aa-error"
+done
+run GAME_DIR="$work/missing" bash "$work/scripts/play.sh" --help > "$work/help"
+grep -q 'Defaults: local gameplay build, Series X' "$work/help"
 printf 'Launcher checks passed. No game started.\n'
