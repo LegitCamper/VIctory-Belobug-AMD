@@ -164,6 +164,17 @@ pooling; `VICTORY_PIPELINE_BOOST=0` disables waiter priority boosts;
 (default: 15000 ms). These ports do not
 establish an FPS gain: compare the same save, camera and gameplay build.
 
+Focused ports from DexNom/VIctory `5f4c3df4` alternate texture retries with
+new uploads and let texture reads proceed during unrelated memory remaps.
+Remap protection includes entire temporarily unmapped views, including batch
+destinations; existing Proton placeholder tracking is retained.
+`VICTORY_RANGE_MAPPING=0` restores global exclusion for comparison.
+`VICTORY_PARALLEL_PRELUDES=1` opts into worker recording of sufficiently large
+batches of independent transition preludes. State planning and GPU submission
+stay ordered. Repeated command lists, small batches, and preludes containing
+uploads or depth-twin copies stay serial to preserve their snapshot ownership.
+This switch defaults off. These ports do not establish a Linux FPS gain.
+
 For PC FSR 4.1.2, set `[paths].fidelityfx_dir` in `victory.toml` or
 `VICTORY_FIDELITYFX_DIR` to the folder containing AMD's signed
 `amd_fidelityfx_upscaler_dx12.dll`. Use the DirectX 12 upscaler in

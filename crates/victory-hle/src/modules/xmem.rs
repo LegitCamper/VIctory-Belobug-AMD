@@ -522,6 +522,26 @@ struct Physical {
 }
 
 impl Physical {
+    fn unmap_extent(&self, base: usize, end: usize) -> std::ops::Range<usize> {
+        if base >= end {
+            return base..base;
+        }
+        let start = self.views.range(..=base).next_back()
+            .filter(|(at, (size, _))| at.saturating_add(*size) > base)
+            .map_or(base, |(&at, _)| at);
+        let end = self.views.range(..end).next_back()
+            .map_or(end, |(&at, (size, _))| end.max(at.saturating_add(*size)));
+        start..end
+    }
+
+    fn change_extent(&self, ops: &[Op]) -> std::ops::Range<usize> {
+        let Some(first) = ops.first() else { return 0..0 };
+        ops.iter().fold(first.at..first.at, |extent, op| {
+            let affected = self.unmap_extent(op.at, op.at.saturating_add(PAGE));
+            extent.start.min(affected.start)..extent.end.max(affected.end)
+        })
+    }
+
     /// What the page at `at` shows.
     fn slice_at(&self, at: usize) -> Option<Slice> {
         self.views
@@ -1196,6 +1216,11 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    if n == 0 {
+        return address;
+    }
+    let Some(len) = n.checked_mul(PAGE) else { return std::ptr::null_mut() };
+    let Some(end) = base.checked_add(len) else { return std::ptr::null_mut() };
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
@@ -1216,8 +1241,8 @@ pub extern "system" fn XMemMapPhysicalPages(
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`victory_gpu::title_memory_remapping`).
-    let _changing = victory_gpu::title_memory_remapping();
-    unmap(&mut physical, base, n * PAGE);
+    let _changing = victory_gpu::title_memory_remapping_range(physical.unmap_extent(base, end));
+    unmap(&mut physical, base, len);
     let Some(pages) = pages else {
         return address;
     };
@@ -1296,11 +1321,19 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
+    if len == 0 {
+        return true;
+    }
+    let span = if from == 0 { Some(len) } else { len.checked_next_multiple_of(PAGE) };
+    let Some(end) = span.and_then(|span| to.checked_add(span)) else { return false };
+    if from.checked_add(len).is_none() {
+        return false;
+    }
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
     let mut physical = physical();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
-    let _changing = victory_gpu::title_memory_remapping();
+    let _changing = victory_gpu::title_memory_remapping_range(physical.unmap_extent(to, end));
     unmap(&mut physical, to, len);
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
@@ -1319,6 +1352,12 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
+    if ranges.iter().any(|&(to, from, len)| {
+        len.checked_next_multiple_of(PAGE as u64).and_then(|span| to.checked_add(span)).is_none()
+            || from.checked_add(len).is_none()
+    }) {
+        return false;
+    }
     let _costed = Costed::begin(None);
     lift_thread();
     if side_by_side() <= 1 {
@@ -1353,7 +1392,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             ops.push(Op::new(to, slice.flatten()));
             at += 1;
         }
-        let _changing = victory_gpu::title_memory_remapping();
+        let _changing = victory_gpu::title_memory_remapping_range(physical.change_extent(&ops));
         ok &= change(&mut physical, ops);
     }
     ok
@@ -1362,6 +1401,9 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
 /// Maps (page number not 0) or unmaps each address; false if a page is not
 /// the title's or the host refuses one.
 fn scatter(wanted: &[(usize, usize)]) -> bool {
+    if wanted.iter().any(|(address, _)| address.checked_add(PAGE).is_none()) {
+        return false;
+    }
     let mut ok = true;
     let mut at = 0;
     while at < wanted.len() {
@@ -1391,7 +1433,7 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         if let Some(costed) = &mut costed {
             costed.pages = Some(ops.len());
         }
-        let _changing = victory_gpu::title_memory_remapping();
+        let _changing = victory_gpu::title_memory_remapping_range(physical.change_extent(&ops));
         ok &= change(&mut physical, ops);
     }
     ok
@@ -2168,6 +2210,33 @@ mod tests {
         unsafe { at(3).cast::<u32>().write(7) };
         assert_eq!(XMemMapPhysicalPages(base, 4, std::ptr::null()), base);
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn mapping_extents_include_whole_views_and_all_batch_destinations() {
+        let pages = allocate(1);
+        let slice = page_table().pages.get(&pages[0]).unwrap().clone();
+        let mut mapped = Physical::default();
+        mapped.views.insert(4 * PAGE, (3 * PAGE, slice.clone()));
+        mapped.views.insert(9 * PAGE, (2 * PAGE, slice));
+        assert_eq!(mapped.unmap_extent(5 * PAGE, 6 * PAGE), 4 * PAGE..7 * PAGE);
+        assert_eq!(mapped.unmap_extent(7 * PAGE, 9 * PAGE), 7 * PAGE..9 * PAGE);
+        assert_eq!(mapped.unmap_extent(6 * PAGE, 10 * PAGE), 4 * PAGE..11 * PAGE);
+        assert_eq!(mapped.unmap_extent(5 * PAGE, 5 * PAGE), 5 * PAGE..5 * PAGE);
+        let ops = [Op::new(5 * PAGE, None), Op::new(10 * PAGE, None)];
+        assert_eq!(mapped.change_extent(&ops), 4 * PAGE..11 * PAGE);
+        assert_eq!(mapped.change_extent(&[]), 0..0);
+        assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn mapping_rejects_overflow_before_reading_guest_page_arrays() {
+        let invalid = usize::MAX as *mut c_void;
+        assert!(XMemMapPhysicalPages(invalid, 1, std::ptr::null()).is_null());
+        assert!(XMemMapPhysicalPages(std::ptr::null_mut(), usize::MAX, std::ptr::null()).is_null());
+        assert!(!map_alias(u64::MAX, 1, PAGE as u64));
+        assert!(!map_aliases(&[(u64::MAX, 1, PAGE as u64)]));
+        assert!(!scatter(&[(usize::MAX, 0)]));
     }
 
     #[test]

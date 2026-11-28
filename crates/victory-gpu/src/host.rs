@@ -1462,6 +1462,191 @@ pub(crate) struct HostList {
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
+struct PlannedPrelude {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    transitions: Vec<(ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>,
+}
+
+impl PlannedPrelude {
+    fn record(self) {
+        let barriers: Vec<_> = self
+            .transitions
+            .iter()
+            .map(|(resource, before, after)| transition(resource, *before, *after))
+            .collect();
+        let recorded = unsafe {
+            self.allocator.Reset().and_then(|()| {
+                self.list.Reset(&self.allocator, None)?;
+                self.list.ResourceBarrier(&barriers);
+                self.list.Close()
+            })
+        };
+        if let Err(error) = recorded {
+            fail(format_args!(
+                "a host state prelude did not record ({error})"
+            ));
+        }
+    }
+}
+
+fn record_preludes(plans: Vec<PlannedPrelude>) {
+    if plans.len() < 4
+        || plans
+            .iter()
+            .map(|plan| plan.transitions.len())
+            .sum::<usize>()
+            < 256
+    {
+        for plan in plans {
+            plan.record();
+        }
+    } else {
+        crate::shadow::wide_run(
+            plans
+                .into_iter()
+                .map(|plan| Box::new(move || plan.record()) as Box<dyn FnOnce() + Send>)
+                .collect(),
+        );
+    }
+}
+
+fn parallel_preludes_allowed(
+    enabled: bool,
+    mut lists: impl ExactSizeIterator<Item = usize>,
+) -> bool {
+    if !enabled || lists.len() < 4 {
+        return false;
+    }
+    let mut unique = std::collections::HashSet::with_capacity(lists.len());
+    lists.all(|list| unique.insert(list))
+}
+
+fn parallel_preludes(runs: &[&HostList]) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let enabled = *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_PARALLEL_PRELUDES").is_some_and(|value| value == "1")
+    });
+    parallel_preludes_allowed(
+        enabled,
+        runs.iter().map(|list| std::ptr::from_ref(*list) as usize),
+    )
+}
+
+#[cfg(test)]
+mod prelude_tests {
+    use super::*;
+
+    #[test]
+    fn parallel_preludes_require_opt_in_and_distinct_list_allocators() {
+        let allowed = |enabled, lists: &[usize]| {
+            super::parallel_preludes_allowed(enabled, lists.iter().copied())
+        };
+        assert!(!allowed(false, &[1, 2, 3, 4]));
+        assert!(!allowed(true, &[]));
+        assert!(!allowed(true, &[1, 2, 3]));
+        assert!(!allowed(true, &[1, 2, 3, 1]));
+        assert!(allowed(true, &[1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn prelude_workers_preserve_interdependent_copy_order() {
+        let Some(host) = host() else {
+            eprintln!("no D3D12 device; prelude GPU ordering test skipped");
+            return;
+        };
+        for parallel in [false, true] {
+            let buffer = host.uav_buffer(4).unwrap();
+            let (upload, data) = host.upload_buffer(16).unwrap();
+            let readback = host.read_back_buffer(16).unwrap();
+            let expected = [11u32, 22, 33, 44];
+            unsafe {
+                std::ptr::copy_nonoverlapping(expected.as_ptr(), data.cast::<u32>(), expected.len())
+            };
+            let mut allocators = Vec::new();
+            let mut lists = Vec::new();
+            let mut plans = Vec::new();
+            let mut before = D3D12_RESOURCE_STATE_COMMON;
+            for index in 0..4 {
+                let (allocator, list) = host.make_prelude().unwrap();
+                let mut transitions = Vec::new();
+                for barrier in 0..65 {
+                    let after = if barrier % 2 == 0 {
+                        D3D12_RESOURCE_STATE_COPY_DEST
+                    } else {
+                        D3D12_RESOURCE_STATE_COPY_SOURCE
+                    };
+                    transitions.push((buffer.clone(), before, after));
+                    before = after;
+                }
+                lists.push(Some(list.cast::<ID3D12CommandList>().unwrap()));
+                allocators.push(allocator.clone());
+                plans.push(PlannedPrelude {
+                    allocator,
+                    list,
+                    transitions,
+                });
+                let (allocator, list) = host.make_prelude().unwrap();
+                unsafe {
+                    allocator.Reset().unwrap();
+                    list.Reset(&allocator, None).unwrap();
+                    list.CopyBufferRegion(&buffer, 0, &upload, index * 4, 4);
+                    list.ResourceBarrier(&[transition(
+                        &buffer,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    list.CopyBufferRegion(&readback, index * 4, &buffer, 0, 4);
+                    list.Close().unwrap();
+                }
+                before = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                lists.push(Some(list.cast::<ID3D12CommandList>().unwrap()));
+                allocators.push(allocator);
+            }
+            if parallel {
+                record_preludes(plans);
+            } else {
+                for plan in plans {
+                    plan.record();
+                }
+            }
+            unsafe {
+                let queue: ID3D12CommandQueue = host
+                    .device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                queue.ExecuteCommandLists(&lists);
+                queue.Signal(&fence, 1).unwrap();
+                let started = std::time::Instant::now();
+                while fence.GetCompletedValue() < 1 {
+                    assert!(
+                        started.elapsed().as_secs() < 10,
+                        "prelude submission timed out"
+                    );
+                    std::thread::yield_now();
+                }
+                host.device.GetDeviceRemovedReason().unwrap();
+                let mut mapped = std::ptr::null_mut();
+                readback
+                    .Map(
+                        0,
+                        Some(&D3D12_RANGE { Begin: 0, End: 16 }),
+                        Some(&mut mapped),
+                    )
+                    .unwrap();
+                let actual = std::slice::from_raw_parts(mapped.cast::<u32>(), 4).to_vec();
+                readback.Unmap(0, Some(&D3D12_RANGE::default()));
+                assert_eq!(actual, expected, "parallel={parallel}");
+            }
+            drop(allocators);
+        }
+    }
+}
+
 /// Whether a host list's prelude is made when the list first needs one. A
 /// prelude runs the texture transitions and twin copies a list needs before
 /// it; lists that name no texture never have one, and every host list was
@@ -5966,11 +6151,13 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        let parallel = parallel_preludes(runs);
+        let mut preludes = Vec::new();
         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
         for (_run, list) in runs.iter().enumerate() {
             let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude(&uploads) {
+            if let Some(prelude) = list.prelude(&uploads, parallel.then_some(&mut preludes)) {
                 #[cfg(feature = "diagnostics")]
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
                 lists.push(Some(prelude));
@@ -5988,6 +6175,7 @@ impl Host {
         batch.fill();
         stage.next("submit: the last refreshes");
         batch.flush();
+        record_preludes(preludes);
         crate::watch::ask_once_end();
         #[cfg(feature = "diagnostics")]
         split.part(2);
@@ -7010,7 +7198,11 @@ impl HostList {
     /// from the other, if a list submitted earlier left it behind. For
     /// title-written textures refreshed on this submission (`uploads`), it
     /// records `CopyTextureRegion` right before the list runs.
-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
+    fn prelude(
+        &self,
+        uploads: &[(crate::texture::PreludeUpload, bool)],
+        plans: Option<&mut Vec<PlannedPrelude>>,
+    ) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -7119,6 +7311,29 @@ impl HostList {
         else {
             fail(format_args!("no host list for a state prelude"));
         };
+        // ponytail: copy preludes stay inline until their snapshot ownership is proven.
+        if syncs.is_empty()
+            && uploads.is_empty()
+            && let Some(plans) = plans
+        {
+            let transitions = barriers
+                .iter()
+                .map(|barrier| {
+                    let change = unsafe { &barrier.Anonymous.Transition };
+                    (
+                        change.pResource.as_ref().expect("texture transition resource").clone(),
+                        change.StateBefore,
+                        change.StateAfter,
+                    )
+                })
+                .collect();
+            plans.push(PlannedPrelude {
+                allocator: allocator.clone(),
+                list: list.clone(),
+                transitions,
+            });
+            return list.cast().ok();
+        }
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
         let recorded = unsafe {
