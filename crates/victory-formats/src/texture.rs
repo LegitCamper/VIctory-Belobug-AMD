@@ -264,6 +264,71 @@ fn shared_pattern(kind: usize, element_log2: u32, block_log2: u32) -> &'static S
         .get_or_init(|| pattern(kind, element_log2, block_log2).map(|bits| spread(&bits)))
 }
 
+static SERIES_S_TILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set before creating title textures; existing layouts retain their model's pattern.
+pub fn set_series_s_tiling(series_s: bool) {
+    SERIES_S_TILING.store(series_s, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// GFX10_SW_64K_R_X_1xaa_RBPLUS coordinate XOR masks, ported from DexNom/VIctory.
+/// Series X uses 32 pipes / 8 packers; Series S uses 8 pipes / 4 packers.
+/// ponytail: zero additional base pipe XOR only; extend when resources expose that value.
+fn render_xor_pattern(series_s: bool, element_bytes: u32) -> &'static SwizzlePattern {
+    let (columns, rows): (&[u16], &[u16]) = match (series_s, element_bytes) {
+        (false, 2) => (
+            &[2, 4, 8, 0x80, 0x200, 0x800, 0x1400, 0x8100, 0x1000],
+            &[
+                0x10, 0x20, 0x40, 0x2000, 0x300, 0x400, 0x4800, 0x8100, 0x1000,
+            ],
+        ),
+        (false, 4) => (
+            &[4, 8, 0x40, 0x2000, 0x200, 0x800, 0x1400, 0x8100, 0x1000],
+            &[
+                0x10, 0x20, 0x80, 0x4000, 0x300, 0x400, 0x8800, 0x100, 0x1000,
+            ],
+        ),
+        (false, 8) => (
+            &[8, 0x20, 0x40, 0x4000, 0x200, 0x800, 0x1400, 0x8100, 0x1000],
+            &[
+                0x10, 0x80, 0x2000, 0x8000, 0x300, 0x400, 0x800, 0x100, 0x1000,
+            ],
+        ),
+        (true, 2) => (
+            &[2, 4, 8, 0x80, 0x200, 0x1400, 0x2100, 0x8000, 0x4000],
+            &[
+                0x10, 0x20, 0x40, 0x800, 0x300, 0x400, 0x4100, 0x8000, 0x2000,
+            ],
+        ),
+        (true, 4) => (
+            &[4, 8, 0x40, 0x800, 0x200, 0x2400, 0x4100, 0x8000],
+            &[
+                0x10, 0x20, 0x80, 0x1000, 0x300, 0x400, 0x8100, 0x4000, 0x2000,
+            ],
+        ),
+        (true, 8) => (
+            &[8, 0x20, 0x40, 0x1000, 0x200, 0x4400, 0x8100, 0x2000],
+            &[0x10, 0x80, 0x800, 0x2000, 0x300, 0x400, 0x8100, 0x4000],
+        ),
+        _ => return &EMPTY_PATTERN,
+    };
+    static PATTERNS: [[OnceLock<SwizzlePattern>; 3]; 2] =
+        [const { [const { OnceLock::new() }; 3] }; 2];
+    PATTERNS[usize::from(series_s)][element_bytes.trailing_zeros() as usize - 1].get_or_init(|| {
+        let contributions = |basis: &[u16]| {
+            let mut offsets = vec![0; 1 << basis.len()];
+            for (bit, &value) in basis.iter().enumerate() {
+                let span = 1 << bit;
+                for index in 0..span {
+                    offsets[span + index] = offsets[index] ^ u32::from(value);
+                }
+            }
+            offsets
+        };
+        [contributions(columns), contributions(rows), Vec::new()]
+    })
+}
+
 const MAX_MIPS: u32 = 16;
 
 /// The largest width, height and depth (or array size) accepted, in texels.
@@ -280,6 +345,13 @@ const BLOCK_1K_3D: [[u32; 3]; 5] = [[16, 8, 8], [8, 8, 8], [8, 8, 4], [8, 4, 4],
 
 impl Layout {
     pub fn new(desc: &Desc) -> Result<Layout, Error> {
+        Self::new_for_model(
+            desc,
+            SERIES_S_TILING.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    fn new_for_model(desc: &Desc, series_s: bool) -> Result<Layout, Error> {
         let d = *desc;
         let block_log2 = d.swizzle.block_log2().ok_or(Error::Invalid)?;
         let valid = (1..=MAX_EXTENT).contains(&d.width)
@@ -302,7 +374,7 @@ impl Layout {
         if block_log2 == 0 {
             Ok(Layout::linear(d))
         } else {
-            Ok(Layout::tiled(d, block_log2))
+            Ok(Layout::tiled(d, block_log2, series_s))
         }
     }
 
@@ -344,7 +416,7 @@ impl Layout {
         }
     }
 
-    fn tiled(d: Desc, block_log2: u32) -> Layout {
+    fn tiled(d: Desc, block_log2: u32, series_s: bool) -> Layout {
         let element_log2 = d.element_bytes.trailing_zeros();
         let bpe = u64::from(d.element_bytes);
         let block_bytes = 1u64 << block_log2;
@@ -509,6 +581,14 @@ impl Layout {
                 usize::from(d.swizzle.display())
             };
             shared_pattern(kind, element_log2, block_log2)
+        } else if d.swizzle == Swizzle::SW_64KB_R_X
+            && d.dimension == Dimension::Tex2d
+            && d.depth == 1
+            && d.mips == 1
+            && d.samples == 1
+            && d.block == 1
+        {
+            render_xor_pattern(series_s, d.element_bytes)
         } else {
             &EMPTY_PATTERN
         };
@@ -527,12 +607,8 @@ impl Layout {
     }
 
     /// Whether [`Layout::offset`] and the copies work for this layout:
-    /// linear and the modes without pipe or bank XOR, single-sampled.
-    ///
-    /// shortcut: no addressing for the XOR modes (`_X`, `_T`) and MSAA;
-    /// they need the GPU's pipe and bank configuration (Series X and S
-    /// differ). Titles use them for render targets and depth, which the
-    /// host renders; add them when a title copies into or out of one.
+    /// linear and non-XOR modes, plus single-layer, single-mip 2D render-XOR
+    /// with two-, four-, or eight-byte uncompressed elements. Single-sampled only.
     pub fn addressable(&self) -> bool {
         self.desc.swizzle == Swizzle::LINEAR || !self.pattern[0].is_empty()
     }
@@ -570,7 +646,23 @@ impl Layout {
             let row = u64::from(y) * u64::from(m.pitch) + u64::from(x);
             return Ok(base + row * u64::from(self.desc.element_bytes));
         }
+        if self.desc.swizzle == Swizzle::SW_64KB_R_X {
+            return Ok(self.render_xor_offset(m, x, y));
+        }
         Ok(base + self.row(m, y, z) + self.column(m, x))
+    }
+
+    fn render_xor_offset(&self, mip: &Mip, column: u32, row: u32) -> u64 {
+        let [width, height, _] = self.block;
+        let block =
+            u64::from(row / height) * u64::from(mip.pitch / width) + u64::from(column / width);
+        let columns = &self.pattern[0];
+        let rows = &self.pattern[1];
+        block * self.alignment
+            + u64::from(
+                columns[column as usize & (columns.len() - 1)]
+                    ^ rows[row as usize & (rows.len() - 1)],
+            )
     }
 
     /// The part of an address that depends on the row (and depth in a
@@ -706,6 +798,22 @@ impl Layout {
         let tiled_need = if DETILE { self.bytes_from(mip) } else { self.size };
         if tiled_len < tiled_need as usize || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);
+        }
+        if self.desc.swizzle == Swizzle::SW_64KB_R_X {
+            for row in 0..m.height {
+                for column in (0..m.width).step_by(16 / n) {
+                    let linear_column = column as usize * n;
+                    let tiled_offset = self.render_xor_offset(m, column, row) as usize;
+                    copy_run::<DETILE>(
+                        src,
+                        dst,
+                        tiled_offset,
+                        row as usize * row_pitch + linear_column,
+                        16.min(bytes - linear_column),
+                    );
+                }
+            }
+            return Ok(());
         }
         let linear = self.desc.swizzle == Swizzle::LINEAR;
         // The row and depth contribute one common base to every column, so
@@ -945,6 +1053,128 @@ mod tests {
             block: 1,
             samples: 1,
             swizzle,
+        }
+    }
+
+    #[test]
+    fn render_xor_readback_layout_is_addressable() {
+        let layout = Layout::new(&desc(256, 256, 1, 4, Swizzle::SW_64KB_R_X)).unwrap();
+        assert!(layout.addressable());
+    }
+
+    /// Address hashes from DexNom's independent AMD addrlib GFX10.3 PAL c5e8000 check.
+    #[test]
+    fn render_xor_matches_addrlib_and_roundtrips_padded_rows() {
+        for (series_s, element_bytes, hashes) in [
+            (false, 2, [0x10514417061b8725, 0x11a55308ad39a7b9]),
+            (false, 4, [0xd4556429b544c925, 0x7a2302116719e58f]),
+            (false, 8, [0x30aa25589f795b25, 0xb5f483c6ddf11404]),
+            (true, 2, [0x67cde4ff6e728f25, 0x2eb48d52f015da36]),
+            (true, 4, [0xce798e86f5ab1d25, 0x6cddf048fc97e768]),
+            (true, 8, [0xe107baa89506c525, 0x7b7f2a812bdc611b]),
+        ] {
+            for ((width, height), expected) in [(256, 256), (513, 357)].into_iter().zip(hashes) {
+                let description = desc(width, height, 1, element_bytes, Swizzle::SW_64KB_R_X);
+                let layout = Layout::new_for_model(&description, series_s).unwrap();
+                let again = Layout::new_for_model(&description, series_s).unwrap();
+                assert!(std::ptr::eq(layout.pattern, again.pattern));
+                let pitch = width as usize * element_bytes as usize + 32;
+                let mut linear = vec![0x55; pitch * height as usize];
+                let mut tiled = vec![0xee; layout.size as usize];
+                let mut reference = tiled.clone();
+                let mut hash = 0xcbf29ce484222325u64;
+                for row in 0..height {
+                    for column in 0..width {
+                        let offset = layout.offset(0, column, row, 0).unwrap() as u32;
+                        for byte in offset.to_le_bytes() {
+                            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+                        }
+                        let value = u64::from(column + width * row)
+                            .wrapping_mul(0x9e3779b97f4a7c15)
+                            .to_le_bytes();
+                        let source =
+                            row as usize * pitch + column as usize * element_bytes as usize;
+                        linear[source..][..element_bytes as usize]
+                            .copy_from_slice(&value[..element_bytes as usize]);
+                        reference[offset as usize..][..element_bytes as usize]
+                            .copy_from_slice(&value[..element_bytes as usize]);
+                    }
+                }
+                assert_eq!(hash, expected);
+                layout.tile(&mut tiled, 0, 0, &linear, pitch, 0).unwrap();
+                assert_eq!(tiled, reference);
+                let mut output = vec![0x55; linear.len()];
+                layout.detile(&tiled, 0, 0, &mut output, pitch, 0).unwrap();
+                assert_eq!(output, linear);
+            }
+        }
+    }
+
+    #[test]
+    fn render_xor_rejects_unknown_layouts_and_short_buffers() {
+        let description = desc(256, 256, 1, 4, Swizzle::SW_64KB_R_X);
+        for series_s in [false, true] {
+            for unsupported in [
+                Desc {
+                    dimension: Dimension::Tex3d,
+                    ..description
+                },
+                Desc {
+                    depth: 2,
+                    ..description
+                },
+                Desc {
+                    mips: 2,
+                    ..description
+                },
+                Desc {
+                    samples: 2,
+                    ..description
+                },
+                Desc {
+                    block: 4,
+                    ..description
+                },
+                Desc {
+                    element_bytes: 1,
+                    ..description
+                },
+                Desc {
+                    element_bytes: 16,
+                    ..description
+                },
+                Desc {
+                    swizzle: Swizzle::SW_64KB_D_X,
+                    ..description
+                },
+            ] {
+                let layout = Layout::new_for_model(&unsupported, series_s).unwrap();
+                assert!(!layout.addressable(), "{unsupported:?}");
+                assert_eq!(layout.offset(0, 0, 0, 0), Err(Error::Unsupported));
+            }
+            let layout = Layout::new_for_model(&description, series_s).unwrap();
+            let mut tiled = vec![0; layout.size as usize];
+            let mut linear = vec![0; 256 * 256 * 4];
+            assert_eq!(
+                layout.tile(&mut tiled[..1], 0, 0, &linear, 1024, 0),
+                Err(Error::TooSmall)
+            );
+            assert_eq!(
+                layout.tile(&mut tiled, 0, 0, &linear[..1], 1024, 0),
+                Err(Error::TooSmall)
+            );
+            assert_eq!(
+                layout.detile(&tiled[..1], 0, 0, &mut linear, 1024, 0),
+                Err(Error::TooSmall)
+            );
+            assert_eq!(
+                layout.tile(&mut tiled, 0, 0, &linear, 1023, 0),
+                Err(Error::TooSmall)
+            );
+            assert_eq!(
+                layout.tile(&mut tiled, 0, 1, &linear, 1024, 0),
+                Err(Error::Invalid)
+            );
         }
     }
 

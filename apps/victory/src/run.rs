@@ -9,6 +9,19 @@ use crate::{Console, Unimplemented};
 mod fsr_4k;
 
 #[cfg(any(windows, test))]
+fn frame_generation_requested(value: Option<&std::ffi::OsStr>, has_upscaler: bool) -> Result<bool> {
+    match value {
+        None => Ok(false),
+        Some(value) if value == "0" => Ok(false),
+        Some(value) if value == "1" => {
+            anyhow::ensure!(has_upscaler, "VICTORY_FIDELITYFX_FRAMEGEN=1 requires VICTORY_FSR_4K=quality, balanced or performance (Series X)");
+            Ok(true)
+        }
+        Some(_) => anyhow::bail!("VICTORY_FIDELITYFX_FRAMEGEN must be 0 or 1"),
+    }
+}
+
+#[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
 
 #[cfg(any(windows, test))]
@@ -58,6 +71,10 @@ pub fn run(
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
     let fsr = fsr_4k::FsrPreset::requested()?;
+    let framegen = frame_generation_requested(
+        std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN").as_deref(),
+        fsr.is_some(),
+    )?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -78,6 +95,12 @@ pub fn run(
         victory_hle::modules::fidelityfx::use_host_dir(dir)
             .map_err(anyhow::Error::msg)
             .with_context(|| format!("loading the PC FSR upscaler from {}", dir.display()))?;
+        if framegen {
+            victory_hle::modules::fidelityfx::use_frame_generation(dir)
+                .map_err(anyhow::Error::msg)
+                .context("loading AMD FSR 3 frame generation")?;
+            tracing::warn!("Experimental FSR 3 frame generation requested: synchronous SDR presentation, HUD included; verify the generated-frames log before comparing FPS");
+        }
         // SAFETY: Windows supports setting the environment across threads.
         // No title code has run or queried DXGI yet.
         unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
@@ -634,6 +657,23 @@ mod cpu_check_tests {
     #[test]
     fn skip_env_var_bypasses_missing_avx2() {
         assert!(check_cpu_features_with(false, Some("1")).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod framegen_tests {
+    use super::frame_generation_requested;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn frame_generation_requires_explicit_opt_in_and_host_upscaling() {
+        for upscaler in [false, true] {
+            assert!(!frame_generation_requested(None, upscaler).unwrap());
+            assert!(!frame_generation_requested(Some(OsStr::new("0")), upscaler).unwrap());
+            assert!(frame_generation_requested(Some(OsStr::new("true")), upscaler).is_err());
+        }
+        assert!(frame_generation_requested(Some(OsStr::new("1")), false).is_err());
+        assert!(frame_generation_requested(Some(OsStr::new("1")), true).unwrap());
     }
 }
 

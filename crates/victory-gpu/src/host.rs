@@ -1333,6 +1333,7 @@ pub(crate) struct HostList {
     pub(crate) list: rec::Rec,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
+    pub(crate) hudless_captured: std::sync::atomic::AtomicBool,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -4308,6 +4309,7 @@ impl Host {
                 allocator,
                 list: rec::Rec::new(list),
                 deferred: Mutex::default(),
+                hudless_captured: std::sync::atomic::AtomicBool::new(false),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
@@ -6599,6 +6601,7 @@ impl HostList {
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
+        self.hudless_captured.store(false, std::sync::atomic::Ordering::Relaxed);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -6684,7 +6687,7 @@ impl HostList {
     /// as [`HostList::transition`] does a title resource's host copy, and
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
-    fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+    pub(crate) fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
@@ -9214,6 +9217,7 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 const BUFFERS: u32 = 2;
 
 struct Presenter {
+    framegen: Option<crate::framegen::Presentation>,
     swap_chain: IDXGISwapChain3,
     width: u32,
     height: u32,
@@ -9660,6 +9664,7 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
     ) -> Option<bool> {
+        let hudless = crate::framegen::hudless::take(overlay.is_none().then_some(texture));
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {
@@ -9705,6 +9710,11 @@ impl Host {
             }
         }
         if (p.width, p.height, p.format) != (width, height, format) {
+            if let Some(framegen) = &mut p.framegen
+                && !framegen.disable(&p.swap_chain)
+            {
+                return None;
+            }
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             // SAFETY: no back buffer is held; every submission was waited for.
@@ -9757,7 +9767,7 @@ impl Host {
             let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
-            let slot = if late_free_present() && !read_now {
+            let slot = if late_free_present() && !read_now && p.framegen.is_none() {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
@@ -9900,6 +9910,17 @@ impl Host {
                 ));
                 list.ResourceBarrier(&post);
             }
+            let generated = if let Some(framegen) = &mut p.framegen {
+                let generated = format == DXGI_FORMAT_R8G8B8A8_UNORM
+                    && framegen.prepare(&p.swap_chain, &self.device, copy, [width, height], frame, hudless);
+                if !generated && !framegen.disable(&p.swap_chain) {
+                    copy.close();
+                    return None;
+                }
+                generated
+            } else {
+                false
+            };
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -9926,6 +9947,13 @@ impl Host {
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
             let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            if let Some(framegen) = &mut p.framegen {
+                if generated && status == windows::Win32::Foundation::S_OK {
+                    framegen.presented(&p.swap_chain, frame);
+                } else if !framegen.disable(&p.swap_chain) {
+                    return None;
+                }
+            }
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
                 p.panel.frame(p.meter.line_due());
@@ -9967,15 +9995,23 @@ impl Host {
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            let (swap_chain, framegen) = match crate::framegen::Presentation::create(
+                &factory, &self.queue, hwnd, &desc,
+            ) {
+                Some((chain, framegen)) => (chain, Some(framegen)),
+                None => (
+                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                        .cast::<IDXGISwapChain3>()?,
+                    None,
+                ),
+            };
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                framegen,
                 width,
                 height,
                 format,

@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Linux/Proton launcher. Ray-traced lighting defaults off; --rt enables it.
-#   scripts/play.sh [--diag|--release|--gameplay] [--safe] [--rt] [--aa|--quality] [--warm] [-- extra victory args]
+#   scripts/play.sh [--diag|--release|--gameplay] [--safe] [--rt] [--aa|--quality|--fsr MODE] [--framegen] [--warm] [-- extra victory args]
 #   --warm: translate the title's shader archive, build previously used pipelines, then exit.
 #   Defaults: gameplay build, Series S with the Vice-Tay Proton benchmark settings.
-# Env: GAME_DIR, PROTON (dir with `proton`), any VICTORY_* to override.
+# Env: GAME_DIR, PROTON (dir with `proton`), VICTORY_VKD3D_DIR, any VICTORY_* to override.
 # ponytail: untested-upstream path; Windows + play.ps1 is the supported one.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 GAME_DIR=${GAME_DIR:-/mnt/Games/GTA6.Xbox.v1.0.2.1-CYBERLEEK}
 
-safe=0 warm=0 quality=0 aa=0 build=gameplay extra=()
+safe=0 warm=0 quality=0 aa=0 framegen=0 fsr= build=gameplay extra=()
 while [[ $# -gt 0 ]]; do case $1 in
   --safe) safe=1; shift ;; --rt) export VICTORY_BVH_BUILDER=${VICTORY_BVH_BUILDER:-1}; shift ;;
   --release) build=release; shift ;;
@@ -19,21 +19,45 @@ while [[ $# -gt 0 ]]; do case $1 in
   --fast) shift ;;
   --aa) aa=1; shift ;;
   --quality) quality=1; shift ;;
+  --fsr)
+    case ${2:-} in quality|balanced|performance) fsr=$2 ;; *) echo '--fsr requires quality, balanced or performance.' >&2; exit 2 ;; esac
+    shift 2 ;;
+  --framegen) framegen=1; shift ;;
   --help|-h)
     printf '%s\n' \
-      'Usage: scripts/play.sh [--aa | --quality] [--rt] [--safe] [--warm] [-- extra victory args]' \
+      'Usage: scripts/play.sh [--aa | --quality | --fsr MODE] [--framegen] [--rt] [--safe] [--warm] [-- extra victory args]' \
       'Defaults: local gameplay build, fast Series S settings, ray tracing off.' \
       '  --aa       Spatial FXAA on Series S scene; HUD stays unfiltered.' \
       '  --quality  Series X, 2560x1440 output, native render scale; more GPU work.' \
+      '  --fsr MODE Series X SDR 4K, PC FSR quality/balanced/performance.' \
+      '  --framegen Experimental FSR 3 frame generation; requires --fsr MODE.' \
+      '             Set VICTORY_FIDELITYFX_DIR to the SDK signedbin folder.' \
       '  --rt       Enable ray-traced lighting (slower).' \
       '  --warm     Translate shaders and warm previously used pipelines.' \
       '  --gameplay Use optimized gameplay build (default, reduced logging).' \
       '  --release  Use separate release build with full logging.' \
       '  --diag     Use local diagnostics build (slower, detailed logging).' \
+      '  VICTORY_VKD3D_DIR selects a matched x64 d3d12.dll/d3d12core.dll pair.' \
+      '  Defaults to ~/.local/share/victory/vkd3d-proton when present; 0 uses Proton stock.' \
       'Environment overrides defaults. Native 3440x1440 is not supported.'
     exit 0 ;;
   --) shift; break ;; *) break ;; esac; done
 ((quality && aa)) && { echo '--aa requires Series S; use --quality separately.' >&2; exit 2; }
+fsr=${fsr:-${VICTORY_FSR_4K:-}}
+[[ $fsr == 0 ]] && fsr=
+if [[ -n $fsr ]]; then
+  case $fsr in quality|balanced|performance) ;; *) echo 'Invalid FSR preset.' >&2; exit 2 ;; esac
+  ((aa || quality)) && { echo '--fsr cannot be combined with --aa or --quality.' >&2; exit 2; }
+  for name in VICTORY_OUTPUT VICTORY_RENDER_SCALE VICTORY_UPSCALER; do
+    [[ -z ${!name:-} ]] || { echo "Unset $name when using --fsr; the FSR preset owns these settings." >&2; exit 2; }
+  done
+  export VICTORY_FSR_4K=$fsr
+fi
+if ((framegen)); then export VICTORY_FIDELITYFX_FRAMEGEN=1; fi
+case ${VICTORY_FIDELITYFX_FRAMEGEN:-0} in 0|1) ;; *) echo 'VICTORY_FIDELITYFX_FRAMEGEN must be 0 or 1.' >&2; exit 2 ;; esac
+if [[ ${VICTORY_FIDELITYFX_FRAMEGEN:-0} == 1 && -z $fsr ]]; then
+  echo '--framegen requires --fsr quality, balanced or performance.' >&2; exit 2
+fi
 [[ -f $GAME_DIR/game_scarlett_master.exe ]] || { echo "No game exe in $GAME_DIR"; exit 1; }
 
 features=()
@@ -47,7 +71,9 @@ if [[ $build == release ]]; then
   echo 'Release uses full logging. For lower CPU overhead, use --gameplay; --quality works with either build.' >&2
 fi
 set_default() { [[ -n ${!1:-} ]] || export "$1=$2"; }
-if ((quality)); then
+if [[ -n $fsr ]]; then
+  extra+=(--console series-x)
+elif ((quality)); then
   extra+=(--console series-x)
   set_default VICTORY_OUTPUT 2560x1440
   set_default VICTORY_RENDER_SCALE 1
@@ -81,6 +107,9 @@ if ((safe)); then set_default VICTORY_UNDER_WIDE 0; set_default VICTORY_LAND_ECH
 else set_default VICTORY_THIN 1; set_default VICTORY_JOIN_PARTS 8; set_default VICTORY_UPLOAD_AHEAD 1; fi
 
 winpath() { local r; r=$(realpath -m "$1"); echo "Z:${r//\//\\}"; }
+if [[ ${VICTORY_FIDELITYFX_DIR:-} == /* ]]; then
+  export VICTORY_FIDELITYFX_DIR=$(winpath "$VICTORY_FIDELITYFX_DIR")
+fi
 export VICTORY_GAME_DIR=$(winpath "$GAME_DIR")
 export VICTORY_CACHE_DIR=${VICTORY_CACHE_DIR:-$(winpath "$HOME/.cache/victory")}
 export VICTORY_DATA_DIR=${VICTORY_DATA_DIR:-$(winpath "$HOME/.local/share/victory/data")}
@@ -109,6 +138,17 @@ cd "$root"
 # run prepares or updates the prefix. runinprefix preserves console output,
 # exit status and argument boundaries without passing title arguments to cmd.
 "$PROTON/proton" run 'C:\windows\system32\cmd.exe' /c exit
+vkd3d=${VICTORY_VKD3D_DIR:-$HOME/.local/share/victory/vkd3d-proton}
+if [[ $vkd3d != 0 && ( -d $vkd3d || -n ${VICTORY_VKD3D_DIR:-} ) ]]; then
+  for dll in d3d12.dll d3d12core.dll; do
+    [[ -s $vkd3d/$dll ]] || { echo "Missing VKD3D runtime: $vkd3d/$dll" >&2; exit 1; }
+    [[ ! -e ${exe%/*}/$dll ]] || { echo "App-local $dll shadows VICTORY_VKD3D_DIR; remove it before selecting this runtime." >&2; exit 1; }
+  done
+  for dll in d3d12.dll d3d12core.dll; do
+    cp --remove-destination "$vkd3d/$dll" "$STEAM_COMPAT_DATA_PATH/pfx/drive_c/windows/system32/$dll"
+  done
+  echo "VKD3D runtime: $vkd3d" >&2
+fi
 : > "$log"
 tail -n +1 -f "$log" & tail_pid=$!
 trap 'kill "$tail_pid" 2>/dev/null || true' EXIT

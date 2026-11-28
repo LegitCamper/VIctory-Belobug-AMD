@@ -249,14 +249,50 @@ pub fn keys(dir: &Path) -> Vec<String> {
 }
 
 /// What a driver's cached pipelines depend on besides the title's: the
-/// translator with its settings, and the driver.
+/// translator with its settings, the driver, and the loaded D3D12 compiler.
 pub fn fingerprint() -> String {
     let mut h = blake3::Hasher::new();
     h.update(&crate::shader_cache::translation());
     if let Some(host) = crate::host::host() {
         h.update(&host.driver().to_le_bytes());
     }
+    static COMPILER: OnceLock<blake3::Hash> = OnceLock::new();
+    let compiler = COMPILER.get_or_init(|| {
+        let mut hash = blake3::Hasher::new();
+        for name in [c"d3d12.dll", c"d3d12core.dll"] {
+            if let Some(module) = compiler_module_hash(name) {
+                hash.update(name.to_bytes_with_nul());
+                hash.update(module.as_bytes());
+            }
+        }
+        hash.finalize()
+    });
+    h.update(compiler.as_bytes());
     h.finalize().to_hex()[..16].to_owned()
+}
+
+fn compiler_module_hash(name: &std::ffi::CStr) -> Option<blake3::Hash> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleA};
+
+    let module = unsafe { GetModuleHandleA(name.as_ptr().cast()) };
+    if module.is_null() {
+        return None;
+    }
+    let mut path = vec![0u16; 32768];
+    let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
+    if len == 0 || len >= path.len() {
+        tracing::warn!(?name, "could not locate loaded pipeline compiler");
+        return None;
+    }
+    let path = PathBuf::from(std::ffi::OsString::from_wide(&path[..len]));
+    let mut hash = blake3::Hasher::new();
+    let result = std::fs::File::open(&path).and_then(|file| hash.update_reader(file));
+    if let Err(error) = result {
+        tracing::warn!(?path, %error, "could not fingerprint loaded pipeline compiler");
+        return None;
+    }
+    Some(hash.finalize())
 }
 
 /// Whether `warm-bad.txt` is ignored (`VICTORY_WARM_BAD=0`).
@@ -632,6 +668,14 @@ mod tests {
         assert_eq!(walk_shaders(&dir, |stage, hash, at, len| seen.push((stage, hash[0], at, len))), one);
         assert_eq!(seen, [(5, 9, 37, 4)]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compiler_hash_reads_loaded_modules_without_loading_missing_ones() {
+        let hash = compiler_module_hash(c"kernel32.dll").expect("kernel32 is loaded in every Windows process");
+        assert_ne!(hash, blake3::hash(b""));
+        assert_eq!(compiler_module_hash(c"kernel32.dll"), Some(hash));
+        assert_eq!(compiler_module_hash(c"victory-missing-compiler.dll"), None);
     }
 
     #[test]
