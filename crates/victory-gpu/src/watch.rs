@@ -3591,8 +3591,8 @@ pub fn title_memory_splitting(at: usize, len: usize) {
     }
 }
 
-/// Held shared by a read of title memory in place, and alone by the runtime
-/// while it changes what title memory shows.
+/// Pins the address ranges read in place while mapping changes exclude
+/// overlapping readers. Mapping writers remain serialized.
 ///
 /// The runtime does not change a mapping in one step. To unmap one page of
 /// a view it unmaps the whole view and maps what stays again
@@ -3604,11 +3604,13 @@ pub fn title_memory_splitting(at: usize, len: usize) {
 /// had asked whether the texture was all mapped and been told yes. Asking
 /// cannot help; not changing the mapping while such a read is under way
 /// does.
-static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+mod mapping;
+static MAPPING: mapping::MappingLock = mapping::MappingLock::new();
+const ALL_MEMORY: std::ops::Range<usize> = 0..usize::MAX;
 
 /// What the runtime holds while it changes what title memory shows
 /// ([`title_memory_remapping`]).
-pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+pub struct Remapping(#[allow(dead_code)] mapping::Remapping<'static>);
 
 impl Drop for Remapping {
     fn drop(&mut self) {
@@ -3755,6 +3757,11 @@ pub(crate) fn lost(what: &'static str, at: usize, len: usize) {
 /// place is under way and none begins ([`title_memory_reading`]). Taken
 /// around the whole change, the unmapping and the mapping again.
 pub fn title_memory_remapping() -> Remapping {
+    title_memory_remapping_range(ALL_MEMORY)
+}
+
+/// Excludes readers from the complete extent temporarily unmapped by a change.
+pub fn title_memory_remapping_range(range: std::ops::Range<usize>) -> Remapping {
     // For the title's own threads ([`came_back`]).
     install();
     let met = MET.load(std::sync::atomic::Ordering::Relaxed);
@@ -3765,32 +3772,45 @@ pub fn title_memory_remapping() -> Remapping {
             tracing::info!(met, "accesses of title threads that waited for a change of mapping");
         }
     }
-    let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
+    let changing = MAPPING.write(mapping_range(range));
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGING.set((true, false));
     Remapping(changing)
 }
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).
-pub struct Reading(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
+pub struct Reading(#[allow(dead_code)] mapping::Reading<'static>);
 
 /// For reading title memory in place: until what it returns is dropped,
 /// the runtime changes no mapping, so memory found mapped stays mapped.
 /// Not to be taken twice by one thread, nor held across anything that
 /// maps title memory.
 pub fn title_memory_reading() -> Reading {
-    Reading(MAPPING.read().unwrap_or_else(|e| e.into_inner()))
+    title_memory_reading_range(ALL_MEMORY)
+}
+
+fn mapping_range(range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("VICTORY_RANGE_MAPPING").is_none_or(|value| value != "0")) {
+        range
+    } else {
+        ALL_MEMORY
+    }
+}
+
+pub(crate) fn title_memory_reading_range(range: std::ops::Range<usize>) -> Reading {
+    Reading(MAPPING.read(mapping_range(range)))
 }
 
 /// [`title_memory_reading`] if it can be had at once: `None` while the
 /// runtime changes a mapping (or waits to), for a caller that has another
 /// way to read and would rather not wait.
 pub fn title_memory_reading_now() -> Option<Reading> {
-    match MAPPING.try_read() {
-        Ok(guard) => Some(Reading(guard)),
-        Err(std::sync::TryLockError::Poisoned(e)) => Some(Reading(e.into_inner())),
-        Err(std::sync::TryLockError::WouldBlock) => None,
-    }
+    title_memory_reading_range_now(ALL_MEMORY)
+}
+
+pub(crate) fn title_memory_reading_range_now(range: std::ops::Range<usize>) -> Option<Reading> {
+    MAPPING.try_read(mapping_range(range)).map(Reading)
 }
 
 /// The runtime mapped title memory `[at, at + len)`: what it shows is new,

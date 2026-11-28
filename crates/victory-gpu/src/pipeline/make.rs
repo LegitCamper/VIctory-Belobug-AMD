@@ -84,7 +84,7 @@ impl Pending {
         if self.made.get().is_none() {
             let made = if is_bad_key(&self.key) {
                 SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(key = self.key, shaders = ?self.shaders, "not made: the driver's compiler crashed on it before");
+                tracing::warn!(key = self.key, shaders = ?self.shaders, "not made: the driver's compiler crashed or hung on it before");
                 None
             } else {
                 let _building = crate::timeline::span("pipeline: build a host pipeline");

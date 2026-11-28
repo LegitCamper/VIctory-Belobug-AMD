@@ -1402,6 +1402,7 @@ pub(crate) struct HostList {
     pub(crate) list: rec::Rec,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
+    pub(crate) hudless_captured: std::sync::atomic::AtomicBool,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -1461,6 +1462,191 @@ pub(crate) struct HostList {
 
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
+struct PlannedPrelude {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    transitions: Vec<(ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>,
+}
+
+impl PlannedPrelude {
+    fn record(self) {
+        let barriers: Vec<_> = self
+            .transitions
+            .iter()
+            .map(|(resource, before, after)| transition(resource, *before, *after))
+            .collect();
+        let recorded = unsafe {
+            self.allocator.Reset().and_then(|()| {
+                self.list.Reset(&self.allocator, None)?;
+                self.list.ResourceBarrier(&barriers);
+                self.list.Close()
+            })
+        };
+        if let Err(error) = recorded {
+            fail(format_args!(
+                "a host state prelude did not record ({error})"
+            ));
+        }
+    }
+}
+
+fn record_preludes(plans: Vec<PlannedPrelude>) {
+    if plans.len() < 4
+        || plans
+            .iter()
+            .map(|plan| plan.transitions.len())
+            .sum::<usize>()
+            < 256
+    {
+        for plan in plans {
+            plan.record();
+        }
+    } else {
+        crate::shadow::wide_run(
+            plans
+                .into_iter()
+                .map(|plan| Box::new(move || plan.record()) as Box<dyn FnOnce() + Send>)
+                .collect(),
+        );
+    }
+}
+
+fn parallel_preludes_allowed(
+    enabled: bool,
+    mut lists: impl ExactSizeIterator<Item = usize>,
+) -> bool {
+    if !enabled || lists.len() < 4 {
+        return false;
+    }
+    let mut unique = std::collections::HashSet::with_capacity(lists.len());
+    lists.all(|list| unique.insert(list))
+}
+
+fn parallel_preludes(runs: &[&HostList]) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let enabled = *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_PARALLEL_PRELUDES").is_some_and(|value| value == "1")
+    });
+    parallel_preludes_allowed(
+        enabled,
+        runs.iter().map(|list| std::ptr::from_ref(*list) as usize),
+    )
+}
+
+#[cfg(test)]
+mod prelude_tests {
+    use super::*;
+
+    #[test]
+    fn parallel_preludes_require_opt_in_and_distinct_list_allocators() {
+        let allowed = |enabled, lists: &[usize]| {
+            super::parallel_preludes_allowed(enabled, lists.iter().copied())
+        };
+        assert!(!allowed(false, &[1, 2, 3, 4]));
+        assert!(!allowed(true, &[]));
+        assert!(!allowed(true, &[1, 2, 3]));
+        assert!(!allowed(true, &[1, 2, 3, 1]));
+        assert!(allowed(true, &[1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn prelude_workers_preserve_interdependent_copy_order() {
+        let Some(host) = host() else {
+            eprintln!("no D3D12 device; prelude GPU ordering test skipped");
+            return;
+        };
+        for parallel in [false, true] {
+            let buffer = host.uav_buffer(4).unwrap();
+            let (upload, data) = host.upload_buffer(16).unwrap();
+            let readback = host.read_back_buffer(16).unwrap();
+            let expected = [11u32, 22, 33, 44];
+            unsafe {
+                std::ptr::copy_nonoverlapping(expected.as_ptr(), data.cast::<u32>(), expected.len())
+            };
+            let mut allocators = Vec::new();
+            let mut lists = Vec::new();
+            let mut plans = Vec::new();
+            let mut before = D3D12_RESOURCE_STATE_COMMON;
+            for index in 0..4 {
+                let (allocator, list) = host.make_prelude().unwrap();
+                let mut transitions = Vec::new();
+                for barrier in 0..65 {
+                    let after = if barrier % 2 == 0 {
+                        D3D12_RESOURCE_STATE_COPY_DEST
+                    } else {
+                        D3D12_RESOURCE_STATE_COPY_SOURCE
+                    };
+                    transitions.push((buffer.clone(), before, after));
+                    before = after;
+                }
+                lists.push(Some(list.cast::<ID3D12CommandList>().unwrap()));
+                allocators.push(allocator.clone());
+                plans.push(PlannedPrelude {
+                    allocator,
+                    list,
+                    transitions,
+                });
+                let (allocator, list) = host.make_prelude().unwrap();
+                unsafe {
+                    allocator.Reset().unwrap();
+                    list.Reset(&allocator, None).unwrap();
+                    list.CopyBufferRegion(&buffer, 0, &upload, index * 4, 4);
+                    list.ResourceBarrier(&[transition(
+                        &buffer,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    list.CopyBufferRegion(&readback, index * 4, &buffer, 0, 4);
+                    list.Close().unwrap();
+                }
+                before = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                lists.push(Some(list.cast::<ID3D12CommandList>().unwrap()));
+                allocators.push(allocator);
+            }
+            if parallel {
+                record_preludes(plans);
+            } else {
+                for plan in plans {
+                    plan.record();
+                }
+            }
+            unsafe {
+                let queue: ID3D12CommandQueue = host
+                    .device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                queue.ExecuteCommandLists(&lists);
+                queue.Signal(&fence, 1).unwrap();
+                let started = std::time::Instant::now();
+                while fence.GetCompletedValue() < 1 {
+                    assert!(
+                        started.elapsed().as_secs() < 10,
+                        "prelude submission timed out"
+                    );
+                    std::thread::yield_now();
+                }
+                host.device.GetDeviceRemovedReason().unwrap();
+                let mut mapped = std::ptr::null_mut();
+                readback
+                    .Map(
+                        0,
+                        Some(&D3D12_RANGE { Begin: 0, End: 16 }),
+                        Some(&mut mapped),
+                    )
+                    .unwrap();
+                let actual = std::slice::from_raw_parts(mapped.cast::<u32>(), 4).to_vec();
+                readback.Unmap(0, Some(&D3D12_RANGE::default()));
+                assert_eq!(actual, expected, "parallel={parallel}");
+            }
+            drop(allocators);
+        }
+    }
+}
 
 /// Whether a host list's prelude is made when the list first needs one. A
 /// prelude runs the texture transitions and twin copies a list needs before
@@ -4400,6 +4586,7 @@ impl Host {
                 allocator,
                 list: rec::Rec::new(list),
                 deferred: Mutex::default(),
+                hudless_captured: std::sync::atomic::AtomicBool::new(false),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
@@ -5966,11 +6153,13 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        let parallel = parallel_preludes(runs);
+        let mut preludes = Vec::new();
         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
         for (_run, list) in runs.iter().enumerate() {
             let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude(&uploads) {
+            if let Some(prelude) = list.prelude(&uploads, parallel.then_some(&mut preludes)) {
                 #[cfg(feature = "diagnostics")]
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
                 lists.push(Some(prelude));
@@ -5988,6 +6177,7 @@ impl Host {
         batch.fill();
         stage.next("submit: the last refreshes");
         batch.flush();
+        record_preludes(preludes);
         crate::watch::ask_once_end();
         #[cfg(feature = "diagnostics")]
         split.part(2);
@@ -6690,6 +6880,7 @@ impl HostList {
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.deferred().clear();
+        self.hudless_captured.store(false, std::sync::atomic::Ordering::Relaxed);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_twins.store(false, Ordering::Relaxed);
@@ -6776,7 +6967,7 @@ impl HostList {
     /// as [`HostList::transition`] does a title resource's host copy, and
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
-    fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+    pub(crate) fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
@@ -7010,7 +7201,11 @@ impl HostList {
     /// from the other, if a list submitted earlier left it behind. For
     /// title-written textures refreshed on this submission (`uploads`), it
     /// records `CopyTextureRegion` right before the list runs.
-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
+    fn prelude(
+        &self,
+        uploads: &[(crate::texture::PreludeUpload, bool)],
+        plans: Option<&mut Vec<PlannedPrelude>>,
+    ) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -7119,6 +7314,29 @@ impl HostList {
         else {
             fail(format_args!("no host list for a state prelude"));
         };
+        // ponytail: copy preludes stay inline until their snapshot ownership is proven.
+        if syncs.is_empty()
+            && uploads.is_empty()
+            && let Some(plans) = plans
+        {
+            let transitions = barriers
+                .iter()
+                .map(|barrier| {
+                    let change = unsafe { &barrier.Anonymous.Transition };
+                    (
+                        change.pResource.as_ref().expect("texture transition resource").clone(),
+                        change.StateBefore,
+                        change.StateAfter,
+                    )
+                })
+                .collect();
+            plans.push(PlannedPrelude {
+                allocator: allocator.clone(),
+                list: list.clone(),
+                transitions,
+            });
+            return list.cast().ok();
+        }
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
         let recorded = unsafe {
@@ -9341,6 +9559,7 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 const BUFFERS: u32 = 2;
 
 struct Presenter {
+    framegen: Option<crate::framegen::Presentation>,
     swap_chain: IDXGISwapChain3,
     width: u32,
     height: u32,
@@ -9787,6 +10006,7 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
     ) -> Option<bool> {
+        let hudless = crate::framegen::hudless::take(overlay.is_none().then_some(texture));
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {
@@ -9832,6 +10052,11 @@ impl Host {
             }
         }
         if (p.width, p.height, p.format) != (width, height, format) {
+            if let Some(framegen) = &mut p.framegen
+                && !framegen.disable(&p.swap_chain)
+            {
+                return None;
+            }
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             // SAFETY: no back buffer is held; every submission was waited for.
@@ -9884,7 +10109,7 @@ impl Host {
             let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
-            let slot = if late_free_present() && !read_now {
+            let slot = if late_free_present() && !read_now && p.framegen.is_none() {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
@@ -10027,6 +10252,17 @@ impl Host {
                 ));
                 list.ResourceBarrier(&post);
             }
+            let generated = if let Some(framegen) = &mut p.framegen {
+                let generated = format == DXGI_FORMAT_R8G8B8A8_UNORM
+                    && framegen.prepare(&p.swap_chain, &self.device, copy, [width, height], frame, hudless);
+                if !generated && !framegen.disable(&p.swap_chain) {
+                    copy.close();
+                    return None;
+                }
+                generated
+            } else {
+                false
+            };
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -10053,6 +10289,13 @@ impl Host {
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
             let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            if let Some(framegen) = &mut p.framegen {
+                if generated && status == windows::Win32::Foundation::S_OK {
+                    framegen.presented(&p.swap_chain, frame);
+                } else if !framegen.disable(&p.swap_chain) {
+                    return None;
+                }
+            }
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
                 p.panel.frame(p.meter.line_due());
@@ -10094,15 +10337,23 @@ impl Host {
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            let (swap_chain, framegen) = match crate::framegen::Presentation::create(
+                &factory, &self.queue, hwnd, &desc,
+            ) {
+                Some((chain, framegen)) => (chain, Some(framegen)),
+                None => (
+                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                        .cast::<IDXGISwapChain3>()?,
+                    None,
+                ),
+            };
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                framegen,
                 width,
                 height,
                 format,

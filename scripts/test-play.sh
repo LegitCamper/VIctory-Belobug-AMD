@@ -13,7 +13,13 @@ touch "$work/game/game_scarlett_master.exe" \
 printf 'cs_5_1\n' > "$work/compiler.dll"
 cat > "$work/proton/proton" <<'PROTON'
 #!/usr/bin/env bash
-[[ $1 == runinprefix ]] || exit 0
+if [[ $1 == run ]]; then
+  system32=$STEAM_COMPAT_DATA_PATH/pfx/drive_c/windows/system32
+  mkdir -p "$system32"
+  printf 'stock loader\n' > "$system32/d3d12.dll"
+  printf 'stock compiler\n' > "$system32/d3d12core.dll"
+  exit 0
+fi
 {
   printf '%s\n' "$@"
   env | sort
@@ -31,10 +37,11 @@ has 'VICTORY_BVH_BUILDER=0'
 has 'VICTORY_PORT_CONSTANTS=0'
 has 'VICTORY_WC_NO_BACK=1'
 has 'VICTORY_PANEL=0'
-has 'series-s'
-run bash "$work/scripts/play.sh" --gameplay --fast --aa
-has 'VICTORY_FXAA=1'
-has 'series-s'
+has 'series-x'
+! has 'series-s'
+run bash "$work/scripts/play.sh" --gameplay --fast --safe
+has 'series-x'
+! has 'series-s'
 run bash "$work/scripts/play.sh" --gameplay --fast --quality
 has 'series-x'
 ! has 'series-s'
@@ -58,13 +65,57 @@ has 'VICTORY_RENDER_SCALE=0.75'
 has 'VICTORY_BVH_BUILDER=1'
 run bash "$work/scripts/play.sh" --gameplay --fast --rt
 has 'VICTORY_BVH_BUILDER=1'
-run VICTORY_FXAA=0 bash "$work/scripts/play.sh" --gameplay --fast --aa
-has 'VICTORY_FXAA=0'
 run VICTORY_WC_NO_BACK=0 bash "$work/scripts/play.sh"
 has 'VICTORY_WC_NO_BACK=0'
-if run bash "$work/scripts/play.sh" --gameplay --aa --quality 2>/dev/null; then
-  echo 'Expected incompatible AA/quality options to fail.' >&2
-  exit 1
+run VICTORY_FIDELITYFX_DIR="$work/sdk signedbin" bash "$work/scripts/play.sh" --fsr performance --framegen
+has 'series-x'
+! has 'series-s'
+has 'VICTORY_FSR_4K=performance'
+has 'VICTORY_FIDELITYFX_FRAMEGEN=1'
+! grep -q '^VICTORY_OUTPUT=' "$work/capture"
+! grep -q '^VICTORY_RENDER_SCALE=' "$work/capture"
+grep -Fqx "VICTORY_FIDELITYFX_DIR=Z:${work//\//\\}\\sdk signedbin" "$work/capture"
+run VICTORY_FSR_4K=balanced VICTORY_FIDELITYFX_FRAMEGEN=1 bash "$work/scripts/play.sh"
+has 'series-x'
+has 'VICTORY_FSR_4K=balanced'
+for args in '--framegen' '--fsr' '--fsr invalid' '--fsr quality --aa' '--fsr quality --quality'; do
+  read -r -a options <<< "$args"
+  if run bash "$work/scripts/play.sh" "${options[@]}" 2>/dev/null; then
+    echo "Expected invalid options to fail: $args" >&2; exit 1
+  fi
+done
+if run VICTORY_OUTPUT=1920x1080 bash "$work/scripts/play.sh" --fsr balanced 2>/dev/null; then
+  echo 'Expected conflicting FSR output override to fail.' >&2; exit 1
 fi
-run GAME_DIR="$work/missing" bash "$work/scripts/play.sh" --help >/dev/null
+runtime="$work/home/.local/share/victory/vkd3d-proton"
+system32="$work/home/.local/share/victory/pfx/pfx/drive_c/windows/system32"
+mkdir -p "$runtime"
+printf 'fixed loader\n' > "$runtime/d3d12.dll"
+printf 'fixed compiler\n' > "$runtime/d3d12core.dll"
+run bash "$work/scripts/play.sh"
+cmp "$runtime/d3d12.dll" "$system32/d3d12.dll"
+cmp "$runtime/d3d12core.dll" "$system32/d3d12core.dll"
+run VICTORY_VKD3D_DIR=0 bash "$work/scripts/play.sh"
+grep -qx 'stock compiler' "$system32/d3d12core.dll"
+run VICTORY_VKD3D_DIR="$runtime" bash "$work/scripts/play.sh"
+cmp "$runtime/d3d12core.dll" "$system32/d3d12core.dll"
+for invalid in "$work/missing-runtime" "$work/game"; do
+  if run VICTORY_VKD3D_DIR="$invalid" bash "$work/scripts/play.sh" 2>/dev/null; then
+    echo 'Expected missing VKD3D pair to fail.' >&2; exit 1
+  fi
+done
+printf 'local compiler\n' > "$work/target/x86_64-pc-windows-msvc/gameplay/d3d12core.dll"
+if run bash "$work/scripts/play.sh" 2>/dev/null; then
+  echo 'Expected shadowed VKD3D runtime to fail.' >&2; exit 1
+fi
+for options in '--aa' '--aa --quality'; do
+  read -r -a args <<< "$options"
+  if run bash "$work/scripts/play.sh" --gameplay "${args[@]}" 2> "$work/aa-error"; then
+    echo 'Expected Series S-only AA option to fail.' >&2
+    exit 1
+  fi
+  grep -q 'Series S composition path' "$work/aa-error"
+done
+run GAME_DIR="$work/missing" bash "$work/scripts/play.sh" --help > "$work/help"
+grep -q 'Defaults: local gameplay build, Series X' "$work/help"
 printf 'Launcher checks passed. No game started.\n'

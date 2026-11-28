@@ -3912,6 +3912,11 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+            if count == 3 && instances == 1
+                && let [target] = self.targets.as_slice()
+            {
+                crate::framegen::hudless::record(list, self.pipeline as This, *target as This);
+            }
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
