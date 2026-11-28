@@ -105,6 +105,10 @@ built with that feature, request DRED with
 `scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
 something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
 
+`scripts\play-sh.ps1 -GameDir <dir>` runs native Windows with `scripts/play.sh`'s
+defaults (gameplay build, Series X, same switches as `-Quality`, `-Fsr`, `-Warm`).
+Build with `cargo build --locked --profile gameplay -p victory --features gameplay`.
+
 ### Linux / Proton gameplay options
 
 The experimental `bash scripts/play.sh` launcher uses the
