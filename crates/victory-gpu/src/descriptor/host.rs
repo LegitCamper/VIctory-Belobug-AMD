@@ -681,7 +681,7 @@ impl Spans {
             return Vec::new();
         }
         self.forget(index);
-        if end <= start {
+        if start == 0 || end <= start {
             return Vec::new();
         }
         let rule = self.rule;
@@ -2807,7 +2807,7 @@ impl HostHeap {
         // uploaded): slots written with a placed texture view, and with a
         // view of a texture object.
         let texture = match view {
-            Some(View::Placed(false, resource, _)) if resource[0] != 1 => {
+            Some(View::Placed(false, resource, desc)) if resource[0] != 1 && (desc[10] != 0 || desc[11] != 0) => {
                 PLACED_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 true
             }
@@ -2824,7 +2824,7 @@ impl HostHeap {
         // slot shaders pick by index says what it says.
         let placed_view = match view {
             Some(View::Placed(false, resource, desc))
-                if resource[0] != 1 && !self.tabled_lately(index, crate::frame::current()) =>
+                if resource[0] != 1 && (desc[10] != 0 || desc[11] != 0) && !self.tabled_lately(index, crate::frame::current()) =>
             {
                 // (And the level the view starts at: word 4 of a texture
                 // view's description, after format, dimension, mapping
@@ -6097,6 +6097,26 @@ mod tests {
         assert_eq!(slots(62), [1]);
     }
 
+    #[test]
+    fn null_spans_are_not_tracked_or_allowed_to_invalidate_live_spans() {
+        for rule in [Rule::Start, Rule::Overlap, Rule::Never] {
+            let mut spans = Spans { rule, ..Default::default() };
+            assert!(spans.note(1, 0x800, 0x1800, true).is_empty());
+            assert!(spans.note(2, 0x800, 0x1800, true).is_empty());
+            spans.shows(1, 0, 0x1800);
+            for newer in [false, true] {
+                assert!(spans.note(3, 0, 0x4000, newer).is_empty());
+                assert!(spans.slots_at(0).is_empty());
+                assert!(!spans.by_slot.contains_key(&3));
+                assert_eq!(spans.slots_in(0, u64::MAX), [1, 2]);
+            }
+            assert!(spans.note(1, 0, 0x8000, true).is_empty());
+            assert!(!spans.by_slot.contains_key(&1));
+            assert!(!spans.first.contains_key(&1));
+            assert_eq!(spans.slots_in(0, u64::MAX), [2]);
+        }
+    }
+
     /// `VICTORY_STALE_TEXTURES=0`: nothing is ever stale, and a view that
     /// overlaps others is left out of the spans, as before.
     #[test]
@@ -6207,6 +6227,47 @@ mod tests {
         let spans = heap.placed.lock().unwrap();
         assert!(spans.by_slot.is_empty() && spans.by_start.is_empty() && spans.first.is_empty());
         assert!(heap.spanned.all(u64::MAX).is_empty());
+    }
+
+    #[test]
+    fn null_texture_writes_clear_queue_and_span_tracking() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            eprintln!("skipped null texture bookkeeping test: no host D3D12 heap");
+            return;
+        };
+        let view = |address: u64, width: u32| {
+            let mut desc = [0u32; 16];
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            View::Placed(false, [3, 0, 0, 0, width, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc)
+        };
+        let cleared = |slot: u32| {
+            assert!(!heap.queued.may(slot));
+            assert!(!heap.textures.lock().unwrap().slots.contains_key(&slot));
+            assert!(!heap.spanned.all(u64::MAX).contains(&slot));
+            let spans = heap.placed.lock().unwrap();
+            assert!(!spans.by_slot.contains_key(&slot));
+            assert!(!spans.first.contains_key(&slot));
+            assert!(spans.slots_at(0).is_empty());
+        };
+        for seen in [false, true] {
+            assert!(heap.note_buffer(3, Some(&view(0, 64)), seen).is_empty());
+            cleared(3);
+        }
+        let address = 0x7fed_0000_0000u64;
+        assert!(heap.note_buffer(1, Some(&view(address, 64)), false).is_empty());
+        assert!(heap.queued.may(1));
+        assert_eq!(heap.placed.lock().unwrap().slots_at(address), [1]);
+        assert!(heap.note_buffer(1, Some(&view(0, 64)), false).is_empty());
+        cleared(1);
+        assert!(heap.placed.lock().unwrap().by_start.is_empty());
+        assert!(heap.note_buffer(1, Some(&view(address, 64)), false).is_empty());
+        assert_eq!(heap.note_buffer(2, Some(&view(address, 128)), false), [(1, 0)]);
+        assert!(heap.spanned.all(u64::MAX).contains(&1));
+        assert!(heap.placed.lock().unwrap().first.contains_key(&1));
+        assert!(heap.note_buffer(1, Some(&view(0, 64)), false).is_empty());
+        cleared(1);
+        assert!(heap.queued.may(2));
+        assert_eq!(heap.placed.lock().unwrap().slots_at(address), [2]);
     }
 
     #[test]

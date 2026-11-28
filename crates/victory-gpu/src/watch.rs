@@ -2389,6 +2389,13 @@ impl Blocks {
         self.word(block / 64) >> (block % 64) & 1 != 0
     }
 
+    fn all(&self, first: usize, last: usize) -> bool {
+        (first / 64..last.div_ceil(64)).all(|word| {
+            let mask = in_word(word * 64, first, last);
+            self.word(word) & mask == mask
+        })
+    }
+
     /// Whether it was not there.
     fn insert(&self, block: usize) -> bool {
         self.0.set_was(block) == Some(false)
@@ -2882,9 +2889,8 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
         && (PROTECTED.any(first, first + 1) || {
-            // (Renderer port #6: shared, a look only.)
-            let of = |g: &Guards| g.protected.contains(first) || g.absent.contains(first);
-            if port_guard() { of(&guards_timed_shared()) } else { of(&guards_timed()) }
+            let g = guards_timed_shared();
+            g.protected.contains(first) || g.absent.contains(first)
         });
     if !known && !is_view(start, end) {
         return None;
@@ -2896,14 +2902,12 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
         let of = |g: &Guards| -> Option<Vec<usize>> {
-            if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) {
+            if g.clean.all(first, last) && !BESIDE.any(first, last) {
                 return None;
             }
             Some(g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect())
         };
-        // (Renderer port #6: shared, a look only. A block a fault opens
-        // meanwhile was clean, read-only and unwritten when looked at.)
-        let unsure = if port_guard() { of(&guards_timed_shared()) } else { of(&guards_timed()) };
+        let unsure = of(&guards_timed_shared());
         match unsure {
             Some(unsure) => unsure,
             None => {
@@ -4935,6 +4939,23 @@ mod tests {
         unsafe { CloseHandle(section as *mut std::ffi::c_void) };
     }
 
+    #[test]
+    fn clean_guard_checks_share_the_read_lock() {
+        let (section, first, second) = two_views(BLOCK);
+        assert!(guard(first, first + BLOCK).is_some());
+        let held = guards_shared();
+        assert!(GUARDS.try_write().is_err());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            sender.send(guard(first, first + BLOCK)).unwrap();
+        });
+        let checked = receiver.recv_timeout(std::time::Duration::from_secs(2));
+        drop(held);
+        reader.join().unwrap();
+        drop_views(section, &[first, second], BLOCK);
+        assert_eq!(checked.unwrap(), Some(Vec::new()));
+    }
+
     /// The title wrote the pages of a guarded texture through another view
     /// of them: the fault at that view is the guard's to see, and the
     /// guarded view's next check reports the pages written.
@@ -5244,6 +5265,27 @@ mod tests {
         }
         landed.note(usize::MAX / 4096, 1);
         assert!(!landed.since(usize::MAX / 4096, 0, 1));
+    }
+
+    #[test]
+    fn whole_block_checks_match_counting_set_bits() {
+        let blocks = Blocks::new();
+        for base in [0, Blocks::IN_PIECE - 70, 2 * Blocks::IN_PIECE] {
+            blocks.insert_all(base..base + 140);
+            for missing in [None, Some(base), Some(base + 63), Some(base + 64), Some(base + 139)] {
+                if let Some(missing) = missing {
+                    blocks.remove(missing);
+                }
+                for first in [base, base + 1, base + 63, base + 64, base + 139, base + 140] {
+                    for last in [first, first + 1, first + 63, first + 65, base + 141] {
+                        assert_eq!(blocks.all(first, last), blocks.range(first..last).count() == last - first);
+                    }
+                }
+                if let Some(missing) = missing {
+                    blocks.insert(missing);
+                }
+            }
+        }
     }
 
     /// The set of blocks against another of the same.

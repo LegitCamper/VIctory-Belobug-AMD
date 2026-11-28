@@ -1588,6 +1588,19 @@ fn workers() -> &'static Workers {
     workers
 }
 
+fn assist_batch(workers: &Workers, left: &Mutex<usize>) {
+    while *left.lock().unwrap_or_else(|error| error.into_inner()) > 0 {
+        let job = workers.jobs.lock().unwrap_or_else(|error| error.into_inner()).pop_front();
+        match job {
+            Some(job) => {
+                workers.there.fetch_sub(1, Ordering::AcqRel);
+                job()
+            }
+            None => break,
+        }
+    }
+}
+
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
@@ -1616,16 +1629,7 @@ fn wide(jobs: Vec<Job>) {
         }
     }
     workers.more.notify_all();
-    loop {
-        let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-        match job {
-            Some(job) => {
-                workers.there.fetch_sub(1, Ordering::AcqRel);
-                job()
-            }
-            None => break,
-        }
-    }
+    assist_batch(workers, &left.0);
     spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
     let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
     while *n > 0 {
@@ -1891,9 +1895,42 @@ pub(crate) fn back_line(frames: f64) {
 
 #[cfg(test)]
 mod wide_tests {
-    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide, wide_each};
-    use std::sync::Arc;
+    use super::{Job, PIECE, WIDE_JOB, Workers, assist_batch, copy_jobs, find_pieces, wide, wide_each};
+    use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn caller_leaves_other_batches_queued_after_its_batch_completes() {
+        let left = Arc::new(Mutex::new(1));
+        let own_left = left.clone();
+        let unrelated_ran = Arc::new(AtomicUsize::new(0));
+        let unrelated_job_ran = unrelated_ran.clone();
+        let jobs: Vec<Job> = vec![
+            Box::new(move || *own_left.lock().unwrap() = 0),
+            Box::new(move || {
+                unrelated_job_ran.fetch_add(1, Ordering::Relaxed);
+            }),
+        ];
+        let workers = Workers {
+            jobs: Mutex::new(jobs.into()),
+            more: std::sync::Condvar::new(),
+            there: AtomicUsize::new(2),
+        };
+
+        assist_batch(&workers, &left);
+        assert_eq!(*left.lock().unwrap(), 0);
+        assert_eq!(unrelated_ran.load(Ordering::Relaxed), 0);
+        assert_eq!(workers.there.load(Ordering::Relaxed), 1);
+        assert_eq!(workers.jobs.lock().unwrap().len(), 1);
+
+        assist_batch(&workers, &left);
+        assert_eq!(workers.jobs.lock().unwrap().len(), 1);
+        let job = workers.jobs.lock().unwrap().pop_front().unwrap();
+        workers.there.fetch_sub(1, Ordering::AcqRel);
+        job();
+        assert_eq!(unrelated_ran.load(Ordering::Relaxed), 1);
+        assert_eq!(workers.there.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn each_index_runs_once_before_wide_each_returns() {
