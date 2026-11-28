@@ -160,6 +160,14 @@ Pipeline warm/quarantine fingerprints now include the loaded D3D12 DLL contents,
 so a compiler change retries old failures without deleting `warm-bad.txt` or
 disabling crash protection. Translated shader caches remain reusable.
 
+`--warm` translates the shader archive and warms pipelines used in earlier runs.
+`--warm-all` warms every recorded pipeline (about 94,000 on an RX 7900 XT took
+about 18 minutes the first time). The vkd3d shader cache lives in
+`VICTORY_CACHE_DIR`, outside the checkout; an explicit `VKD3D_SHADER_CACHE_PATH`
+overrides it. Neither mode supplies missing translator stages: the 195 merged
+geometry programs (stripped bitcode, used by no recorded pipeline) still need
+geometry translation and host pipeline support.
+
 Additional VIctory-NVIDIA performance ports cover #444 (dynamic descriptor
 bitsets), #448 (dense active heap ranges), #285 (common indirect signatures),
 #347 (cached handles and allocation reuse), #318 (batched refresh checks),

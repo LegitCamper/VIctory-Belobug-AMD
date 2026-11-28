@@ -31,9 +31,12 @@ run() {
     GAME_DIR="$work/game" D3DCOMPILER="$work/compiler.dll" \
     TEST_CAPTURE="$work/capture" "$@"
 }
-has() { grep -qx -- "$1" "$work/capture"; }
+has() { grep -Fqx -- "$1" "$work/capture"; }
 run bash "$work/scripts/play.sh"
 has 'VICTORY_BVH_BUILDER=0'
+has "VKD3D_SHADER_CACHE_PATH=Z:${work//\//\\}\\home\\.cache\\victory"
+run VKD3D_SHADER_CACHE_PATH=0 bash "$work/scripts/play.sh"
+has 'VKD3D_SHADER_CACHE_PATH=0'
 has 'VICTORY_PORT_CONSTANTS=0'
 has 'VICTORY_WC_NO_BACK=1'
 has 'VICTORY_PANEL=0'
@@ -108,6 +111,14 @@ printf 'local compiler\n' > "$work/target/x86_64-pc-windows-msvc/gameplay/d3d12c
 if run bash "$work/scripts/play.sh" 2>/dev/null; then
   echo 'Expected shadowed VKD3D runtime to fail.' >&2; exit 1
 fi
+rm "$work/target/x86_64-pc-windows-msvc/gameplay/d3d12core.dll"
+touch "$work/game/shaders.rpf"
+run bash "$work/scripts/play.sh" --warm
+has 'warm'
+has '--used'
+run bash "$work/scripts/play.sh" --warm-all
+has 'warm'
+! has '--used'
 for options in '--aa' '--aa --quality'; do
   read -r -a args <<< "$options"
   if run bash "$work/scripts/play.sh" --gameplay "${args[@]}" 2> "$work/aa-error"; then

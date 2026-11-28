@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Linux/Proton launcher. Ray-traced lighting defaults off; --rt enables it.
-#   scripts/play.sh [--diag|--release|--gameplay] [--safe] [--rt] [--quality|--fsr MODE] [--framegen] [--warm] [-- extra victory args]
+#   scripts/play.sh [--diag|--release|--gameplay] [--safe] [--rt] [--quality|--fsr MODE] [--framegen] [--warm|--warm-all] [-- extra victory args]
 #   --warm: translate the title's shader archive, build previously used pipelines, then exit.
 #   Defaults: gameplay build, Series X with the Vice-Tay Proton benchmark settings.
 # Env: GAME_DIR, PROTON (dir with `proton`), VICTORY_VKD3D_DIR, any VICTORY_* to override.
@@ -9,13 +9,14 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 GAME_DIR=${GAME_DIR:-/mnt/Games/GTA6.Xbox.v1.0.2.1-CYBERLEEK}
 
-safe=0 warm=0 quality=0 aa=0 framegen=0 fsr= build=gameplay extra=()
+safe=0 warm=0 warm_all=0 quality=0 aa=0 framegen=0 fsr= build=gameplay extra=()
 while [[ $# -gt 0 ]]; do case $1 in
   --safe) safe=1; shift ;; --rt) export VICTORY_BVH_BUILDER=${VICTORY_BVH_BUILDER:-1}; shift ;;
   --release) build=release; shift ;;
   --diag) build=diag; shift ;;
   --gameplay) build=gameplay; shift ;;
   --warm) warm=1; shift ;;
+  --warm-all) warm=1; warm_all=1; shift ;;
   --fast) shift ;;
   --aa) aa=1; shift ;;
   --quality) quality=1; shift ;;
@@ -25,7 +26,7 @@ while [[ $# -gt 0 ]]; do case $1 in
   --framegen) framegen=1; shift ;;
   --help|-h)
     printf '%s\n' \
-      'Usage: scripts/play.sh [--quality | --fsr MODE] [--framegen] [--rt] [--safe] [--warm] [-- extra victory args]' \
+      'Usage: scripts/play.sh [--quality | --fsr MODE] [--framegen] [--rt] [--safe] [--warm | --warm-all] [-- extra victory args]' \
       'Defaults: local gameplay build, Series X, ray tracing off.' \
       '  --aa       Unsupported: FXAA requires the Series S composition path.' \
       '  --quality  Series X, 2560x1440 output, native render scale; more GPU work.' \
@@ -34,6 +35,7 @@ while [[ $# -gt 0 ]]; do case $1 in
       '             Set VICTORY_FIDELITYFX_DIR to the SDK signedbin folder.' \
       '  --rt       Enable ray-traced lighting (slower).' \
       '  --warm     Translate shaders and warm previously used pipelines.' \
+      '  --warm-all Translate shaders and warm every recorded pipeline.' \
       '  --gameplay Use optimized gameplay build (default, reduced logging).' \
       '  --release  Use separate release build with full logging.' \
       '  --diag     Use local diagnostics build (slower, detailed logging).' \
@@ -109,6 +111,7 @@ export VICTORY_GAME_DIR=$(winpath "$GAME_DIR")
 export VICTORY_CACHE_DIR=${VICTORY_CACHE_DIR:-$(winpath "$HOME/.cache/victory")}
 export VICTORY_DATA_DIR=${VICTORY_DATA_DIR:-$(winpath "$HOME/.local/share/victory/data")}
 mkdir -p ~/.cache/victory ~/.local/share/victory/data ~/.local/share/victory/pfx
+set_default VKD3D_SHADER_CACHE_PATH "$VICTORY_CACHE_DIR"
 export STEAM_COMPAT_DATA_PATH=${STEAM_COMPAT_DATA_PATH:-$HOME/.local/share/victory/pfx}
 export STEAM_COMPAT_CLIENT_INSTALL_PATH=${STEAM_COMPAT_CLIENT_INSTALL_PATH:-$HOME/.local/share/victory}
 export PROTON_USE_XALIA=0
@@ -148,9 +151,11 @@ fi
 tail -n +1 -f "$log" & tail_pid=$!
 trap 'kill "$tail_pid" 2>/dev/null || true' EXIT
 if ((warm)); then
+  warm_args=(--used)
+  ((warm_all)) && warm_args=()
   {
     "$PROTON/proton" runinprefix "$exe" shaders "$(winpath "$GAME_DIR/shaders.rpf")" &&
-    "$PROTON/proton" runinprefix "$exe" warm --used --jobs 2
+    "$PROTON/proton" runinprefix "$exe" warm "${warm_args[@]}" --jobs 2
   } >> "$log" 2>&1
 else
   "$PROTON/proton" runinprefix "$exe" run "$(winpath "$GAME_DIR/game_scarlett_master.exe")" \
