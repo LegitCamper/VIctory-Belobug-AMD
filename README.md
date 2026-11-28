@@ -108,7 +108,7 @@ something is wrong. `-RayTracing` turns the title's ray-traced indirect light on
 ### Linux / Proton gameplay options
 
 The experimental `bash scripts/play.sh` launcher uses the
-optimized gameplay build and Series S. Ray-traced lighting defaults off;
+optimized gameplay build and Series X. Ray-traced lighting defaults off;
 `--rt` restores it. Explicit environment values override launcher defaults.
 All launch defaults, including `VICTORY_WC_NO_BACK=1`, live in this checkout's
 `scripts/play.sh`; binaries come from this checkout's `target` directory.
@@ -118,13 +118,11 @@ Run `bash scripts/play.sh --gameplay --quality` for quality with reduced CPU
 logging overhead. `--release` selects a separate full-logging executable; rebuilding
 gameplay does not update it. `--fast` is a compatibility flag, not a build selector.
 
-- `--aa`: optional spatial FXAA on the Series S scene in the existing display
-  composition pass. The HUD stays unfiltered. No extra CPU submission, but
-  additional GPU sampling; this is not temporal reconstruction or frame generation.
-  `VICTORY_FXAA=0` disables it.
+- `--aa`: rejected because its FXAA uses the Series S display composition path.
+  The launcher no longer selects Series S; use `--quality` for native 1440p.
 - `--quality`: Series X, 2560x1440 output and native render scale using the
   title's own upscaler. Sharper input costs more GPU work; FPS is not guaranteed
-  to improve. Use separately from `--aa`. Override with `VICTORY_OUTPUT` and
+  to improve. Override with `VICTORY_OUTPUT` and
   `VICTORY_RENDER_SCALE` if needed.
 - Native 3440x1440 is not a supported title mode. Use 16:9 output without
   stretching; these options do not add ultrawide FOV or HUD support.
@@ -161,6 +159,38 @@ An incomplete explicit override or an app-local DLL that shadows it stops launch
 Pipeline warm/quarantine fingerprints now include the loaded D3D12 DLL contents,
 so a compiler change retries old failures without deleting `warm-bad.txt` or
 disabling crash protection. Translated shader caches remain reusable.
+
+Additional VIctory-NVIDIA performance ports cover #444 (dynamic descriptor
+bitsets), #448 (dense active heap ranges), #285 (common indirect signatures),
+#347 (cached handles and allocation reuse), #318 (batched refresh checks),
+#145 (AVX2 copy-back comparisons), #181 (exact-view buffer recycling),
+#283 (warm pipeline scheduling), #340 (pressure-aware sweep cadence), and
+the safe portions of #207 and #390. The #390 render-target transition cache
+is excluded because resource transitions outside that cache can invalidate it.
+The #207 ordinary-reservation placeholder fallback and persistent negative
+query caches are excluded; existing explicit placeholder tracking remains.
+Pipeline priority changes synchronize worker identity with waiters, and recycled
+buffers wait for queued as well as started GPU submissions.
+
+Rescanning keeps the existing 16-part cycle and `VICTORY_TEXTURE_HASH_EVERY=8`.
+The configurable heap-rescan interval is excluded because selection and eviction
+must use the same partition count. `VICTORY_EXACT_POOL_MB=0` disables buffer
+pooling; `VICTORY_PIPELINE_BOOST=0` disables waiter priority boosts;
+`VICTORY_PIPELINE_SLOW=1` retains cold-cache throttling on warm libraries.
+`VICTORY_SWEEP_EVERY_MS=1500` restores the previous forced-sweep cadence
+(default: 15000 ms). These ports do not
+establish an FPS gain: compare the same save, camera and gameplay build.
+
+Focused ports from DexNom/VIctory `5f4c3df4` alternate texture retries with
+new uploads and let texture reads proceed during unrelated memory remaps.
+Remap protection includes entire temporarily unmapped views, including batch
+destinations; existing Proton placeholder tracking is retained.
+`VICTORY_RANGE_MAPPING=0` restores global exclusion for comparison.
+`VICTORY_PARALLEL_PRELUDES=1` opts into worker recording of sufficiently large
+batches of independent transition preludes. State planning and GPU submission
+stay ordered. Repeated command lists, small batches, and preludes containing
+uploads or depth-twin copies stay serial to preserve their snapshot ownership.
+This switch defaults off. These ports do not establish a Linux FPS gain.
 
 For PC FSR 4.1.2, set `[paths].fidelityfx_dir` in `victory.toml` or
 `VICTORY_FIDELITYFX_DIR` to the folder containing AMD's signed

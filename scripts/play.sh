@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Linux/Proton launcher. Ray-traced lighting defaults off; --rt enables it.
-#   scripts/play.sh [--diag|--release|--gameplay] [--safe] [--rt] [--aa|--quality|--fsr MODE] [--framegen] [--warm] [-- extra victory args]
+#   scripts/play.sh [--diag|--release|--gameplay] [--safe] [--rt] [--quality|--fsr MODE] [--framegen] [--warm] [-- extra victory args]
 #   --warm: translate the title's shader archive, build previously used pipelines, then exit.
-#   Defaults: gameplay build, Series S with the Vice-Tay Proton benchmark settings.
+#   Defaults: gameplay build, Series X with the Vice-Tay Proton benchmark settings.
 # Env: GAME_DIR, PROTON (dir with `proton`), VICTORY_VKD3D_DIR, any VICTORY_* to override.
 # ponytail: untested-upstream path; Windows + play.ps1 is the supported one.
 set -euo pipefail
@@ -25,9 +25,9 @@ while [[ $# -gt 0 ]]; do case $1 in
   --framegen) framegen=1; shift ;;
   --help|-h)
     printf '%s\n' \
-      'Usage: scripts/play.sh [--aa | --quality | --fsr MODE] [--framegen] [--rt] [--safe] [--warm] [-- extra victory args]' \
-      'Defaults: local gameplay build, fast Series S settings, ray tracing off.' \
-      '  --aa       Spatial FXAA on Series S scene; HUD stays unfiltered.' \
+      'Usage: scripts/play.sh [--quality | --fsr MODE] [--framegen] [--rt] [--safe] [--warm] [-- extra victory args]' \
+      'Defaults: local gameplay build, Series X, ray tracing off.' \
+      '  --aa       Unsupported: FXAA requires the Series S composition path.' \
       '  --quality  Series X, 2560x1440 output, native render scale; more GPU work.' \
       '  --fsr MODE Series X SDR 4K, PC FSR quality/balanced/performance.' \
       '  --framegen Experimental FSR 3 frame generation; requires --fsr MODE.' \
@@ -42,7 +42,7 @@ while [[ $# -gt 0 ]]; do case $1 in
       'Environment overrides defaults. Native 3440x1440 is not supported.'
     exit 0 ;;
   --) shift; break ;; *) break ;; esac; done
-((quality && aa)) && { echo '--aa requires Series S; use --quality separately.' >&2; exit 2; }
+((aa)) && { echo '--aa requires the Series S composition path; this launcher defaults to Series X. Use --quality for native 1440p.' >&2; exit 2; }
 fsr=${fsr:-${VICTORY_FSR_4K:-}}
 [[ $fsr == 0 ]] && fsr=
 if [[ -n $fsr ]]; then
@@ -71,17 +71,12 @@ if [[ $build == release ]]; then
   echo 'Release uses full logging. For lower CPU overhead, use --gameplay; --quality works with either build.' >&2
 fi
 set_default() { [[ -n ${!1:-} ]] || export "$1=$2"; }
-if [[ -n $fsr ]]; then
-  extra+=(--console series-x)
-elif ((quality)); then
-  extra+=(--console series-x)
+extra+=(--console series-x)
+if ((quality)); then
   set_default VICTORY_OUTPUT 2560x1440
   set_default VICTORY_RENDER_SCALE 1
   set_default VICTORY_UPSCALER 6
-else
-  extra+=(--console series-s)
 fi
-if ((aa)); then set_default VICTORY_FXAA 1; fi
 if [[ -x $HOME/.local/share/proton/GE-Proton11-14-viewtree/proton ]]; then
   set_default PROTON "$HOME/.local/share/proton/GE-Proton11-14-viewtree"
 fi
