@@ -145,6 +145,18 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     if !target.ticket.valid.load(Ordering::Acquire) {
         return None;
     }
+    // ponytail: reject after per-list coalescing; enable these readbacks when their tiling is supported.
+    if !target.layout.addressable() {
+        static REJECTED: AtomicU64 = AtomicU64::new(0);
+        let rejected = REJECTED.fetch_add(1, Ordering::Relaxed) + 1;
+        if rejected.is_power_of_two() {
+            tracing::warn!(rejected, layout = ?target.layout.desc,
+                owner = format_args!("{:#x}", target.ticket.owner),
+                address = format_args!("{:#x}", target.ticket.at),
+                "texture readback skipped: tiling is unsupported");
+        }
+        return None;
+    }
     let host = crate::host::host()?;
     let texture = &target.copy.texture;
     // SAFETY: a live texture kept through the command list's state tracking.

@@ -4634,22 +4634,24 @@ fn make_twinned(
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
-                // shortcut: unordered access to a texture the title placed
-                // itself is not mirrored; give it a resource as shader
-                // views of such textures get when a dispatch writes one.
-                // Each texture is said once (the first 64), with how many times
-                // such a view was asked for so far: what shaders write through
-                // them is lost.
-                static SAID: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                if address == 0 {
+                    return None;
+                }
+                static SAID: Mutex<std::collections::BTreeSet<(bool, u64)>> = Mutex::new(std::collections::BTreeSet::new());
                 static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let times = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-                if (said.len() < 64 && said.insert(at)) || times.is_power_of_two() {
+                if (said.len() < 64 && said.insert((*unordered, address))) || times.is_power_of_two() {
+                    let (kind, consequence) = if *unordered {
+                        ("unordered", "writes through it are lost")
+                    } else {
+                        ("shader", "reads through it return zeros")
+                    };
                     tracing::warn!(
-                        address = format_args!("{at:#x}"),
+                        address = format_args!("{address:#x}"),
                         times,
-                        "placed unordered texture view not mirrored (null: writes through it are lost): resource {resource:?}, view {:?}",
+                        "placed {kind} texture view not mirrored (null: {consequence}): resource {resource:?}, view {:?}",
                         &desc[..10]
                     );
                 }
@@ -5042,6 +5044,13 @@ fn same_placed_texture(a: &View, b: &View) -> bool {
 /// A shader view of a texture the title placed in memory itself, as a view
 /// of the resource made for that memory (on first use).
 pub(crate) fn placed_texture(view: &View) -> Option<View> {
+    placed_texture_with(view, crate::resource::texture_at)
+}
+
+fn placed_texture_with(
+    view: &View,
+    lookup: impl FnOnce(u64, &[u32; 14]) -> Option<crate::object::This>,
+) -> Option<View> {
     const BUFFER: u32 = 1;
     let View::Placed(false, resource, desc) = view else {
         return None;
@@ -5050,7 +5059,10 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
         return None;
     }
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-    let texture = crate::resource::texture_at(address, resource)?;
+    if address == 0 {
+        return None;
+    }
+    let texture = lookup(address, resource)?;
     crate::resource::want_level(texture, crate::resource::first_mip(desc));
     Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
 }
@@ -5226,6 +5238,43 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placed_texture_skips_lookup_for_null_and_non_shader_texture_views() {
+        let texture = [3, 1, 0, 0, 512, 0, 512, 524289, 71, 1, 0, 261, 3145728, 28671];
+        let mut buffer = texture;
+        buffer[0] = 1;
+        let mut desc = [0u32; 16];
+        desc[..10].copy_from_slice(&[71, 4, 5768, 0, 0, 15, 0, 0, 0, 0]);
+        let null_shader = View::Placed(false, texture, desc);
+        desc[10] = 0x1000;
+        for view in [
+            null_shader,
+            View::Placed(true, texture, desc),
+            View::Placed(false, buffer, desc),
+            View::Shader(0, None),
+        ] {
+            assert!(placed_texture_with(&view, |_, _| panic!("unexpected texture lookup")).is_none());
+        }
+    }
+
+    #[test]
+    fn placed_texture_looks_up_the_full_nonzero_address() {
+        let texture = [3, 0, 0, 0, 512, 0, 512, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+        for address in [0x1000u64, 1 << 32] {
+            let mut desc = [0u32; 16];
+            desc[10] = address as u32;
+            desc[11] = (address >> 32) as u32;
+            let mut called = false;
+            assert!(placed_texture_with(&View::Placed(false, texture, desc), |at, resource| {
+                called = true;
+                assert_eq!(at, address);
+                assert_eq!(resource, &texture);
+                None
+            }).is_none());
+            assert!(called);
+        }
+    }
 
     #[test]
     fn kept_resources_survive_borrowed_owned_and_null_updates() {

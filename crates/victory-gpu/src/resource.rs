@@ -4651,6 +4651,34 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn texture_readbacks_require_addressable_layouts() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("SKIP texture_readbacks_require_addressable_layouts: no host GPU");
+            return;
+        };
+        for (layout, supported) in [(1, true), (0x105, true), (0x11a, false)] {
+            let desc = ResourceDesc { layout, ..texture(256, 256, 41, 1) };
+            let null = std::ptr::null();
+            let mut image = null;
+            assert_eq!(
+                create_committed(null, &PROPERTIES, 0, &desc, 0x800, null.cast(), &RESOURCE_IIDS[0], &mut image),
+                S_OK
+            );
+            let copy = host_copy(image).expect("create readback source");
+            let target = crate::texback::Target::new(image).expect("coalesce readback target");
+            let list = host.new_list().expect("create readback command list");
+            let back = crate::texback::record(&list.list, target);
+            list.close();
+            assert_eq!(back.is_some(), supported, "layout {layout:#x}");
+            drop(list);
+            drop(back);
+            drop(copy);
+            assert_eq!(slot::<Release>(image, 0x10)(image), 0);
+        }
+    }
+
     /// A placed texture viewed from a later level has a host copy of that
     /// and the smaller levels; a view from an earlier one gets another.
     #[cfg(windows)]
